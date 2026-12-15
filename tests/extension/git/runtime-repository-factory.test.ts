@@ -9,7 +9,7 @@ import type { GitWorktree } from '@core/git/domain/git-worktree';
 import { stableRepoContextId } from '@extension/repositories/repo-context-id';
 import { CliGitRuntime } from '@extension/git/cli-git-runtime';
 import { GitCliBackend } from '@extension/git/git-cli-backend';
-import { createSubmoduleFixture, createTempGitRepo, type TempGitRepo } from '@tests/helpers/git-repo';
+import { createSubmoduleFixture, createTempGitRepo, normalizePathForCompare, type TempGitRepo } from '@tests/helpers/git-repo';
 import { createSubmoduleRepoContext } from '@extension/repositories/repo-context-factory';
 
 describe('RuntimeRepositoryFactory', () => {
@@ -260,7 +260,8 @@ describe('RuntimeRepositoryFactory', () => {
             const linkedPath = path.join(fixture.parent.cwd, 'child-linked');
             fixture.parent.git(['-C', fixture.subPath, 'worktree', 'add', '-b', 'linked', linkedPath]);
             const fromLinked = factory.createRepository({ ...context, cwd: linkedPath });
-            expect((await fromLinked.listWorktrees()).map((worktree) => worktree.path)).toEqual([childPath, linkedPath]);
+            expect((await fromLinked.listWorktrees()).map((worktree) => normalizePathForCompare(worktree.path)))
+                .toEqual([childPath, linkedPath].map(normalizePathForCompare));
         } finally {
             fixture.cleanup();
         }

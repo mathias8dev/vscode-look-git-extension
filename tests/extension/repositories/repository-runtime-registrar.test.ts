@@ -56,10 +56,10 @@ describe('RepositoryRuntimeRegistrar', () => {
 
             await registrar.refreshContext(registry, context);
 
-            expect(registry.worktrees(child.repoId)).toEqual(expect.arrayContaining([
-                expect.objectContaining({ path: child.cwd, branch: 'new-branch' }),
-                expect.objectContaining({ path: linkedPath, branch: 'refs/heads/linked-branch' }),
-            ]));
+            const worktrees = registry.worktrees(child.repoId);
+            expect(worktrees).toHaveLength(2);
+            expect(worktrees.find((worktree) => samePath(worktree.path, child.cwd))).toMatchObject({ branch: 'new-branch' });
+            expect(worktrees.find((worktree) => samePath(worktree.path, linkedPath))).toMatchObject({ branch: 'refs/heads/linked-branch' });
         } finally {
             fixture.cleanup();
         }

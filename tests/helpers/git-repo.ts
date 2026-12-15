@@ -329,6 +329,8 @@ export function createSubmoduleFixture(): { parent: TempGitRepo; subPath: string
     parent.write('root.txt', 'root\n');
     parent.commit('init parent');
     parent.git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', child.cwd, 'modules/child']);
+    parent.git(['-C', 'modules/child', 'config', 'user.email', 'test@example.com']);
+    parent.git(['-C', 'modules/child', 'config', 'user.name', 'Test User']);
     parent.git(['commit', '-q', '-m', 'add submodule']);
 
     return { parent, subPath: 'modules/child', cleanup() { child.cleanup(); parent.cleanup(); } };
