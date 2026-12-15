@@ -11,12 +11,15 @@ import { CliGitRuntime } from '@extension/git/cli-git-runtime';
 import { GitCliBackend } from '@extension/git/git-cli-backend';
 import { RuntimeGitRepository } from '@extension/git/runtime-git-repository';
 import { RuntimeWorktree } from '@extension/git/runtime-worktree';
+import { RepositoryRuntimeRegistrar } from '@extension/repositories/repository-runtime-registrar';
+import { GraphMessageRouter } from '@extension/messaging/graph-message-router';
+import { GraphOperationStatus, type GraphExtensionToWebviewMessage } from '@protocol/graph/messages';
 import { RepositoryRegistry } from '@extension/repositories/repository-registry';
 import { ChangesViewProvider } from '@extension/views/changes-view-provider';
 import { makeWebviewView, resetVscodeMock } from '@tests/helpers/provider-runtime';
-import { createTempGitRepo, type TempGitRepo } from '@tests/helpers/git-repo';
-import { setInputBoxValue } from '@tests/mocks/vscode';
-import { CommitMode, RepositoryState } from '@protocol/changes/types';
+import { createSubmoduleFixture, createTempGitRepo, type TempGitRepo } from '@tests/helpers/git-repo';
+import { setInputBoxValue, setQuickPickValue } from '@tests/mocks/vscode';
+import { CommitMode, ConflictState, RepositoryState } from '@protocol/changes/types';
 import type { ChangesOperationStatusPush } from '@protocol/changes/messages';
 import { OperationStatus } from '@protocol/shared/operation';
 
@@ -506,6 +509,65 @@ describe('ChangesViewProvider', () => {
 
         await vi.waitFor(() => expect(discardedPaths).toEqual([['src/app.ts']]));
         vi.clearAllTimers();
+    });
+
+    it('invalidates submodule details after a graph rebase conflicts without changing the parent snapshot', async () => {
+        const fixture = createSubmoduleFixture();
+        try {
+            const { parent, subPath } = fixture;
+            parent.git(['-C', subPath, 'checkout', '-b', 'upstream']);
+            parent.write(`${subPath}/child.txt`, 'upstream\n');
+            parent.git(['-C', subPath, 'commit', '-am', 'upstream change']);
+            parent.git(['-C', subPath, 'checkout', 'main']);
+            parent.write(`${subPath}/child.txt`, 'local\n');
+            parent.git(['-C', subPath, 'commit', '-am', 'local change']);
+            const context = { id: 'parent-id', cwd: parent.cwd, kind: RepoKind.Main, label: 'parent' } satisfies RepoContext;
+            const registry = new RepositoryRegistry();
+            await new RepositoryRuntimeRegistrar().registerContext(registry, context);
+            const child = registry.repositories().find((repository) => repository.kind === 'submodule');
+            if (!child) { throw new Error('Expected registered submodule.'); }
+            const provider = new ChangesViewProvider(
+                vscode.Uri.file('/extension'), { currentContext: context, contexts: [context] }, async () => {},
+                undefined, undefined, undefined, undefined, registry,
+            );
+            const view = makeWebviewView();
+            provider.resolveWebviewView(view);
+            await provider.refresh();
+            const parentBefore = view.messages.find((message) => isMessageType(message, 'changes/statusData'));
+            expect(parentBefore).toBeDefined();
+            view.messages.length = 0;
+            const graphMessages: GraphExtensionToWebviewMessage[] = [];
+            const router = new GraphMessageRouter(
+                { currentContext: context, contexts: [context] }, (message) => { graphMessages.push(message); }, () => provider.refresh(),
+                undefined, undefined, undefined, undefined, undefined, registry,
+            );
+
+            setQuickPickValue('Rebase');
+            await router.handle({
+                type: 'graph/branchCommand', command: 'rebaseOnto', branch: 'upstream', isRemote: false,
+                repository: { repoId: child.repoId, kind: 'submodule', path: child.cwd, parentRepoId: context.id },
+            });
+
+            expect(graphMessages).toContainEqual(expect.objectContaining({ type: 'graph/operationStatus', status: GraphOperationStatus.Conflict }));
+            expect(view.messages).toContainEqual({ type: 'changes/submoduleStatusesInvalidated' });
+            expect(view.messages.some((message) => isMessageType(message, 'changes/statusData'))).toBe(false);
+            view.messageHandler?.({ type: 'changes/getSubmoduleStatus', path: subPath, requestId: 'conflict-status' });
+            await vi.waitFor(() => {
+                expect(view.messages).toContainEqual(expect.objectContaining({
+                    type: 'changes/submoduleStatusData', path: subPath, requestId: 'conflict-status',
+                    data: expect.objectContaining({
+                        conflictState: ConflictState.Rebase,
+                        conflicts: [expect.objectContaining({ filePath: 'child.txt' })],
+                    }),
+                }));
+            });
+            view.messageHandler?.({ type: 'changes/ready' });
+            await vi.waitFor(() => {
+                expect(view.messages).toContainEqual(parentBefore);
+            });
+        } finally {
+            fixture.cleanup();
+        }
     });
 
     it('posts the current status snapshot to a newly resolved webview even when data is unchanged', async () => {

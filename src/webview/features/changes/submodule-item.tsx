@@ -241,7 +241,10 @@ export function SubmoduleItem({
             {expanded ? (
                 <div className="submodule-files">
                     {!statusData ? (
-                        <p className="stash-placeholder">Loading changes…</p>
+                        <p className="stash-placeholder">
+                            {loadingStatus ? 'Loading changes…' : 'Changes not loaded.'}
+                            {!loadingStatus ? <button type="button" onClick={() => onAction(SubmoduleAction.Refresh)}>Retry</button> : null}
+                        </p>
                     ) : (
                         <div className="submodule-change-areas">
                             {operationBannerFor(

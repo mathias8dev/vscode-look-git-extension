@@ -1,10 +1,24 @@
+import * as path from 'path';
 import type { GitExec } from '@extension/git/git-exec';
 import type { GitWorktree } from '@core/git/domain/git-worktree';
 import { parseWorktreeList } from '@core/parsing/parse-worktree-list';
+import { samePath } from '@extension/utils/path-compare';
 
-export async function queryWorktrees(execRawReadonly: GitExec, signal?: AbortSignal): Promise<GitWorktree[]> {
+export async function queryWorktrees(
+    execRawReadonly: GitExec,
+    options: { readonly resolveMainWorktreePath?: boolean } = {},
+    signal?: AbortSignal,
+): Promise<GitWorktree[]> {
     const output = await execRawReadonly(['worktree', 'list', '--porcelain'], signal);
-    return parseWorktreeList(output);
+    const worktrees = parseWorktreeList(output);
+    const main = worktrees.find((worktree) => worktree.isMain);
+    if (!options.resolveMainWorktreePath || !main) { return worktrees; }
+    const commonDir = (await execRawReadonly(['rev-parse', '--path-format=absolute', '--git-common-dir'], signal)).replace(/\r?\n$/, '');
+    if (!samePath(main.path, commonDir)) { return worktrees; }
+    // Git can report the common git directory as a submodule's main worktree; core.worktree is relative to that directory.
+    const configuredPath = (await execRawReadonly(['config', '--path', '--get', 'core.worktree'], signal)).replace(/\r?\n$/, '');
+    const mainPath = path.resolve(commonDir, configuredPath);
+    return worktrees.map((worktree) => worktree.isMain ? { ...worktree, path: mainPath } : worktree);
 }
 
 export async function addWorktree(

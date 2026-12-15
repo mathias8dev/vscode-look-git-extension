@@ -1,11 +1,12 @@
 import * as path from 'path';
 import type { GitRepository, Worktree } from '@application/ports/git-topology';
 import type { RepoContext } from '@core/git/domain/repo-context';
-import type { GitSubmodule } from '@core/git/domain/git-worktree';
+import type { GitSubmodule, GitWorktree } from '@core/git/domain/git-worktree';
 import { RuntimeRepositoryFactory } from '@extension/git/runtime-repository-factory';
 import { createSubmoduleRepoContext } from '@extension/repositories/repo-context-factory';
 import type { RepositoryRegistry } from '@extension/repositories/repository-registry';
 import { toRepositoryLocator } from '@extension/mapping/to-protocol';
+import { samePath } from '@extension/utils/path-compare';
 
 export class RepositoryRuntimeRegistrar {
     constructor(
@@ -67,10 +68,25 @@ export class RepositoryRuntimeRegistrar {
             const context = createSubmoduleRepoContext(path.resolve(parentContext.cwd, submodule.path), parentContext.id);
             const existing = existingById.get(context.id);
             registrations.push(existing && registry
-                ? { repository: existing, worktrees: registry.worktrees(existing.repoId) }
+                ? await this.refreshSubmoduleRuntimeRegistration(context, existing, registry.worktrees(existing.repoId), signal)
                 : await this.createSubmoduleRuntimeRegistration(context, signal));
         }
         return registrations;
+    }
+
+    private async refreshSubmoduleRuntimeRegistration(
+        context: RepoContext,
+        repository: GitRepository,
+        worktrees: readonly Worktree[],
+        signal?: AbortSignal,
+    ): Promise<RuntimeRegistration> {
+        const topology = (await repository.listWorktrees(signal)).filter((worktree) => !worktree.isPrunable);
+        const unchanged = topology.length === worktrees.length && topology.every((item) =>
+            worktrees.some((worktree) => sameWorktreeMetadata(worktree, item)));
+        return {
+            repository,
+            worktrees: unchanged ? worktrees : await this.runtimeRepositoryFactory.createWorktrees(context, signal),
+        };
     }
 
     private async createSubmoduleRuntimeRegistration(
@@ -88,4 +104,12 @@ export class RepositoryRuntimeRegistrar {
 interface RuntimeRegistration {
     readonly repository: GitRepository;
     readonly worktrees: readonly Worktree[];
+}
+
+function sameWorktreeMetadata(worktree: Worktree, topology: GitWorktree): boolean {
+    const normalizeHead = (head: string): string => /^0+$/.test(head) ? 'HEAD' : head;
+    return samePath(worktree.path, topology.path)
+        && worktree.isMain === topology.isMain
+        && normalizeHead(worktree.head) === normalizeHead(topology.head)
+        && worktree.branch?.replace(/^refs\/heads\//, '') === topology.branch?.replace(/^refs\/heads\//, '');
 }

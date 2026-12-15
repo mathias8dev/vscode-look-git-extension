@@ -35,6 +35,7 @@ export async function runBranchCommand(
     extensionUri?: vscode.Uri,
     storageUri?: vscode.Uri,
     generateSquashMessage = new GenerateSquashCommitMessageUseCase(new VscodeLanguageModelCommitMessageGenerator()),
+    onMergeStarted: () => void = () => {},
 ): Promise<CommandExecutionResult> {
     const runtimeRepository = requireRuntimeRepository(runtimeTargets);
     const currentBranch = await currentBranchName(runtimeRepository);
@@ -137,7 +138,7 @@ export async function runBranchCommand(
             });
             return commandExecutionResult(false);
         case 'mergeInto':
-            return commandExecutionResult(await mergeBranchIntoCurrent(branch, runtimeTargets, generateSquashMessage, extensionUri));
+            return commandExecutionResult(await mergeBranchIntoCurrent(branch, runtimeTargets, generateSquashMessage, extensionUri, onMergeStarted));
     }
 }
 
@@ -291,11 +292,12 @@ function worktreeForBranch(worktrees: readonly GitWorktree[], branch: string): G
     return worktrees.find((candidate) => shortWorktreeBranch(candidate.branch) === branch);
 }
 
-async function mergeBranchIntoCurrent(branch: string, runtimeTargets: RuntimeCommandTargets, generateSquashMessage: GenerateSquashCommitMessageUseCase, extensionUri?: vscode.Uri): Promise<boolean> {
+async function mergeBranchIntoCurrent(branch: string, runtimeTargets: RuntimeCommandTargets, generateSquashMessage: GenerateSquashCommitMessageUseCase, extensionUri: vscode.Uri | undefined, onMergeStarted: () => void): Promise<boolean> {
     const worktree = requireRuntimeWorktree(runtimeTargets);
     await assertRuntimeNoUnmergedFiles(worktree, 'merging branches');
     const options = await pickMergeOptions(branch, extensionUri, signal => generateSquashMessage.execute(requireRuntimeRepository(runtimeTargets), worktree, branch, signal));
     if (!options) { return false; }
+    onMergeStarted();
     await mergeWithProgress(worktree, branch, options);
     return true;
 }

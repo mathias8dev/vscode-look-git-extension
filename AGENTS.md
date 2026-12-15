@@ -1,6 +1,7 @@
 # AGENTS.md — Architecture & Development Rules
 
-This file is the single source of truth for AI agents working on Look Git (experimental branch).
+This file is the single source of truth for AI agents working on Look Git.
+Development takes place on `main`. The retired `develop` branch must not be used or recreated.
 Read it entirely before writing any code.
 
 ---

@@ -84,6 +84,7 @@ export class ChangesMessageRouter {
                 operation: msg.type,
                 code: errorCodeFor(msg),
             });
+            if (msg.type === 'changes/getSubmoduleStatus' || msg.type === 'changes/getStashFiles' || msg.type === 'changes/getSubmoduleStashFiles') { return; }
             try {
                 await this.refresh();
             } catch (refreshError) {

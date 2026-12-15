@@ -743,7 +743,8 @@ describe('changesState', () => {
             }),
         });
 
-        const freshDetails = reduceChangesState(parentRefresh, {
+        const requested = reduceChangesState(parentRefresh, { type: 'requestSubmoduleStatus', path: 'modules/lib' });
+        const freshDetails = reduceChangesState(requested, {
             type: 'message',
             message: {
                 type: 'changes/submoduleStatusData',
@@ -762,6 +763,32 @@ describe('changesState', () => {
         expect(freshDetails.staleSubmoduleStatusPaths).toEqual([]);
         expect(freshDetails.expandedSubmoduleStashKeys).toEqual([]);
         expect(freshDetails.submoduleStashFilesByKey).toEqual({});
+    });
+
+    it.each(['changes/submoduleStatusesInvalidated', 'changes/statusData'] as const)('invalidates cached details of collapsed submodules on %s', (type) => {
+        const withStatus = reduceChangesState(createInitialChangesState(), {
+            type: 'message',
+            message: statusDataMessage({ submodules: [{ path: 'modules/lib', name: 'lib', status: SubmoduleStatus.Dirty }] }),
+        });
+        const withDetails = reduceChangesState(withStatus, {
+            type: 'message',
+            message: {
+                type: 'changes/submoduleStatusData', requestId: 'sub-1', path: 'modules/lib',
+                data: { staged: [], unstaged: [], conflicts: [], conflictState: ConflictState.None, stashes: [] },
+            },
+        });
+
+        const invalidated = reduceChangesState(withDetails, {
+            type: 'message',
+            message: type === 'changes/statusData' ? { type, data: withDetails.status } : { type },
+        });
+        const expanded = reduceChangesState(invalidated, { type: 'toggleSubmodule', path: 'modules/lib' });
+
+        expect(invalidated.expandedSubmodulePaths).toEqual([]);
+        expect(invalidated.staleSubmoduleStatusPaths).toEqual(['modules/lib']);
+        expect(invalidated.submoduleStatusByPath['modules/lib']).toBe(withDetails.submoduleStatusByPath['modules/lib']);
+        expect(expanded.expandedSubmodulePaths).toEqual(['modules/lib']);
+        expect(expanded.staleSubmoduleStatusPaths).toEqual(['modules/lib']);
     });
 
     it('tracks pending submodule status requests and clears them on response or error', () => {
@@ -796,6 +823,30 @@ describe('changesState', () => {
         expect(freshDetails.loadingSubmoduleStatusPaths).toEqual([]);
         expect(loadingAgain.loadingSubmoduleStatusPaths).toEqual(['modules/lib']);
         expect(failed.loadingSubmoduleStatusPaths).toEqual([]);
+    });
+
+    it.each(['changes/submoduleStatusesInvalidated', 'changes/statusData'] as const)('keeps an invalidation received during a pending detail request on %s', (type) => {
+        const withStatus = reduceChangesState(createInitialChangesState(), {
+            type: 'message',
+            message: statusDataMessage({ submodules: [{ path: 'modules/lib', name: 'lib', status: SubmoduleStatus.Dirty }] }),
+        });
+        const expanded = reduceChangesState(withStatus, { type: 'toggleSubmodule', path: 'modules/lib' });
+        const requested = reduceChangesState(expanded, { type: 'requestSubmoduleStatus', path: 'modules/lib' });
+        const invalidated = reduceChangesState(requested, {
+            type: 'message', message: type === 'changes/statusData' ? { type, data: requested.status } : { type },
+        });
+        const response = {
+            type: 'changes/submoduleStatusData', requestId: 'changes:submodule-status:modules/lib', path: 'modules/lib',
+            data: { staged: [], unstaged: [], conflicts: [], conflictState: ConflictState.None, stashes: [] },
+        } as const;
+        const lateResponse = reduceChangesState(invalidated, { type: 'message', message: response });
+
+        expect(lateResponse.loadingSubmoduleStatusPaths).toEqual([]);
+        expect(lateResponse.staleSubmoduleStatusPaths).toEqual(['modules/lib']);
+
+        const retried = reduceChangesState(lateResponse, { type: 'requestSubmoduleStatus', path: 'modules/lib' });
+        const freshResponse = reduceChangesState(retried, { type: 'message', message: response });
+        expect(freshResponse.staleSubmoduleStatusPaths).toEqual([]);
     });
 
     it('ignores late submodule detail responses for unknown submodules and stale stashes', () => {

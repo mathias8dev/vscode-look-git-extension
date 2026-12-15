@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as vscode from 'vscode';
 import * as path from 'path';
 import { RepoKind, type RepoContext } from '@core/git/domain/repo-context';
 import type { GitBranch, GitStatus } from '@core/git/domain/git-status';
@@ -8,7 +9,7 @@ import type { GitWorktree } from '@core/git/domain/git-worktree';
 import type { GitExecutionContext, GitRuntime } from '@application/ports/git-runtime';
 import type { SemanticGitOperation } from '@application/ports/git-operation';
 import { GitPushOutcome } from '@application/ports/git-capabilities';
-import { GraphOperationStatus, type GraphExtensionToWebviewMessage } from '@protocol/graph/messages';
+import { GraphOperationStatus, type GraphExtensionToWebviewMessage, type GraphWebviewToExtensionMessage } from '@protocol/graph/messages';
 import type { RepositoryLocator } from '@protocol/shared/repo';
 import { CliGitRuntime } from '@extension/git/cli-git-runtime';
 import { GitCliBackend } from '@extension/git/git-cli-backend';
@@ -16,15 +17,20 @@ import { GetGraphDataUseCase, type GraphDataResult } from '@application/usecases
 import { RuntimeGitRepository } from '@extension/git/runtime-git-repository';
 import { RuntimeWorktree } from '@extension/git/runtime-worktree';
 import { GraphMessageRouter } from '@extension/messaging/graph-message-router';
+import { RepositoryRuntimeRegistrar } from '@extension/repositories/repository-runtime-registrar';
+import { createRepoContext } from '@extension/repositories/repo-context-factory';
+import { MergeStrategy } from '@application/ports/merge-strategy';
+import { resetMockVscode, setQuickPickValue, window, workspace } from '@tests/mocks/vscode';
 import { RepositoryRegistry } from '@extension/repositories/repository-registry';
 import type { RepositoryContextAccessor } from '@extension/repositories/repository-selection-store';
-import { createRemoteWorkflowFixture, createTempGitRepo, type TempGitRepo } from '@tests/helpers/git-repo';
+import { createRemoteWorkflowFixture, createSubmoduleFixture, createTempGitRepo, type TempGitRepo } from '@tests/helpers/git-repo';
 
 describe('GraphMessageRouter', () => {
     const repos: TempGitRepo[] = [];
 
     afterEach(() => {
         while (repos.length) { repos.pop()!.cleanup(); }
+        resetMockVscode();
     });
 
     it('resolves commit detail requests through repository locators', async () => {
@@ -269,6 +275,184 @@ describe('GraphMessageRouter', () => {
             type: 'graph/branchFilterInvalidated',
             branch: 'develop',
         }]);
+    });
+
+    it('refreshes submodule branches when the parent graph snapshot has not changed', async () => {
+        const fixture = createSubmoduleFixture();
+        try {
+            const context = createRepoContext(fixture.parent.cwd);
+            const registry = new RepositoryRegistry();
+            await new RepositoryRuntimeRegistrar().registerContext(registry, context);
+            const messages: GraphExtensionToWebviewMessage[] = [];
+            const router = new GraphMessageRouter(
+                repositoryAccessor(context), (message) => { messages.push(message); }, async () => {},
+                undefined, undefined, undefined, undefined, undefined, registry,
+            );
+            await router.handle({ type: 'graph/dataRequest', requestId: 'parent', repoId: context.id, filters: {}, page: { offset: 0, limit: 30 } });
+            await vi.waitFor(() => expect(messages).toContainEqual(expect.objectContaining({ type: 'graph/submodulesPush' })), { timeout: 10000 });
+            messages.length = 0;
+            fixture.parent.git(['-C', fixture.subPath, 'branch', 'new-child-branch']);
+
+            await router.refreshGraphData();
+
+            await vi.waitFor(() => expect(messages).toContainEqual(expect.objectContaining({
+                type: 'graph/submodulesPush',
+                submodules: [expect.objectContaining({ branches: expect.arrayContaining([expect.objectContaining({ name: 'new-child-branch' })]) })],
+            })), { timeout: 10000 });
+            expect(messages.some((message) => message.type === 'graph/dataPush')).toBe(false);
+        } finally {
+            fixture.cleanup();
+        }
+    });
+
+    it.each([
+        ['worktreePull', true], ['branchPull', true], ['branchUpdate', true],
+        ['worktreePull', false], ['branchPull', false], ['branchUpdate', false],
+    ] as const)('detects conflicts in the targeted linked worktree after %s (git fails: %s)', async (command, fails) => {
+        const registry = new RepositoryRegistry();
+        registerRuntimeRepository(registry, neverRuntime());
+        const repository = registry.resolveRepository({ repoId: 'repo-id', kind: 'main', path: '/repo' });
+        const main = registry.worktrees('repo-id')[0]!;
+        vi.spyOn(main, 'getStatus').mockResolvedValue({ staged: [], unstaged: [], conflicts: [], conflictState: 'none' });
+        const linked = new RuntimeWorktree({
+            repoId: 'repo-id', worktreeId: 'linked-id', path: '/repo-linked', gitDir: '/repo-linked/.git',
+            repositoryKind: 'main', isMain: false, head: 'def456', branch: 'feature', dirty: false,
+        }, neverRuntime());
+        registry.registerWorktree(linked);
+        vi.spyOn(repository, 'listBranches').mockResolvedValue([branch()]);
+        vi.spyOn(repository, 'listWorktrees').mockResolvedValue([
+            gitWorktree({ path: '/repo', head: 'abc123', branch: 'refs/heads/main', isMain: true }),
+            gitWorktree({ path: '/repo-linked', head: 'def456', branch: 'refs/heads/feature' }),
+        ]);
+        vi.spyOn(repository, 'getUpstreamBranch').mockResolvedValue('origin/feature');
+        vi.spyOn(repository, 'fetchAll').mockResolvedValue();
+        let conflicted = false;
+        vi.spyOn(linked, 'getStatus').mockImplementation(async () => ({
+            staged: [], unstaged: [], conflicts: conflicted ? [statusEntry('U', 'U', 'conflict.txt')] : [],
+            conflictState: conflicted ? 'merge' : 'none',
+        }));
+        vi.spyOn(linked, 'pull').mockImplementation(async () => {
+            conflicted = true;
+            if (fails) { throw new Error('Merge conflict'); }
+        });
+        const messages: GraphExtensionToWebviewMessage[] = [];
+        const refresh = vi.fn(async () => {});
+        const router = new GraphMessageRouter(
+            repositoryAccessor({ id: 'repo-id', cwd: '/repo', kind: RepoKind.Main, label: 'repo' }),
+            (message) => { messages.push(message); }, refresh,
+            undefined, undefined, undefined, undefined, undefined, registry,
+        );
+        const message: GraphWebviewToExtensionMessage = command === 'worktreePull'
+            ? { type: 'graph/worktreeCommand', command: 'pull', path: linked.path }
+            : { type: 'graph/branchCommand', command: command === 'branchPull' ? 'pullBranchWorktree' : 'update', branch: 'feature', isRemote: false };
+
+        setQuickPickValue('Pull (--no-rebase)');
+        await router.handle(message);
+
+        expect(messages).toContainEqual(expect.objectContaining({ type: 'graph/operationStatus', status: GraphOperationStatus.Conflict }));
+        expect(messages.some((item) => item.type === 'graph/error')).toBe(false);
+        expect(refresh).toHaveBeenCalledOnce();
+    });
+
+    it.each([false, true])('finishes a squash merge before refreshing views (refresh fails: %s)', async (refreshFails) => {
+        const registry = new RepositoryRegistry();
+        registerRuntimeRepository(registry, neverRuntime());
+        const repository = registry.resolveRepository({ repoId: 'repo-id', kind: 'main', path: '/repo' });
+        const worktree = registry.worktrees('repo-id')[0]!;
+        vi.spyOn(repository, 'listBranches').mockResolvedValue([branch()]);
+        vi.spyOn(worktree, 'getStatus').mockResolvedValue({ staged: [], unstaged: [], conflicts: [], conflictState: 'none' });
+        vi.spyOn(worktree, 'merge').mockResolvedValue();
+        setQuickPickValue('Squash (--squash)');
+        let releaseRefresh: (() => void) | undefined;
+        let markRefreshStarted: (() => void) | undefined;
+        const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+        const refreshStarted = new Promise<void>((resolve) => { markRefreshStarted = resolve; });
+        const messages: GraphExtensionToWebviewMessage[] = [];
+        const router = new GraphMessageRouter(
+            repositoryAccessor({ id: 'repo-id', cwd: '/repo', kind: RepoKind.Main, label: 'repo' }),
+            (message) => { messages.push(message); }, async () => {
+                markRefreshStarted?.();
+                await refreshGate;
+                if (refreshFails) { throw new Error('View refresh failed'); }
+            }, undefined, undefined, undefined, undefined, undefined, registry,
+        );
+
+        const request = router.handle({ type: 'graph/branchCommand', command: 'mergeInto', branch: 'feature', isRemote: false });
+        await refreshStarted;
+        try {
+            expect(worktree.merge).toHaveBeenCalledWith('feature', { strategy: MergeStrategy.Squash }, expect.any(AbortSignal));
+            expect(messages).toContainEqual(expect.objectContaining({ type: 'graph/operationStatus', status: GraphOperationStatus.Success }));
+        } finally {
+            releaseRefresh?.();
+            await request;
+        }
+        expect(messages.filter((message) => message.type === 'graph/operationStatus').map((message) => message.status))
+            .toEqual([GraphOperationStatus.Running, GraphOperationStatus.Success]);
+        if (refreshFails) {
+            expect(messages).toContainEqual(expect.objectContaining({ type: 'graph/error', error: expect.objectContaining({ code: 'refreshFailed' }) }));
+        }
+    });
+
+    it.each([false, true])('runs custom Squash + no-ff after both messages and reports its result before refreshing (conflicts: %s)', async (conflicts) => {
+        const fixture = createSubmoduleFixture();
+        let request: Promise<void> | undefined;
+        let releaseRefresh: (() => void) | undefined;
+        const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+        try {
+            const { parent, subPath } = fixture;
+            parent.git(['-C', subPath, 'checkout', '-b', 'feature']);
+            parent.write(`${subPath}/child.txt`, 'incoming\n');
+            parent.git(['-C', subPath, 'commit', '-am', 'incoming change']);
+            const sourceHead = parent.gitTrim(['-C', subPath, 'rev-parse', 'HEAD']);
+            parent.git(['-C', subPath, 'checkout', 'main']);
+            parent.write(`${subPath}/${conflicts ? 'child.txt' : 'target.txt'}`, 'target\n');
+            parent.git(['-C', subPath, 'add', '-A']);
+            parent.git(['-C', subPath, 'commit', '-m', 'target change']);
+            const previousHead = parent.gitTrim(['-C', subPath, 'rev-parse', 'HEAD']);
+            const context = createRepoContext(parent.cwd);
+            const registry = new RepositoryRegistry();
+            await new RepositoryRuntimeRegistrar().registerContext(registry, context);
+            const child = registry.repositories().find((repository) => repository.kind === 'submodule');
+            if (!child) { throw new Error('Expected registered submodule.'); }
+            const messages: GraphExtensionToWebviewMessage[] = [];
+            const refresh = vi.fn(async () => refreshGate);
+            const router = new GraphMessageRouter(
+                repositoryAccessor(context), (message) => { messages.push(message); }, refresh,
+                undefined, undefined, undefined, vscode.Uri.file('/extension'), undefined, registry,
+            );
+            workspace.values.set('lookGit.commitMessageEditor', 'editor');
+            setQuickPickValue('Squash + no-ff');
+
+            request = router.handle({
+                type: 'graph/branchCommand', command: 'mergeInto', branch: 'feature', isRemote: false,
+                repository: { repoId: child.repoId, kind: 'submodule', path: child.cwd, parentRepoId: context.id },
+            });
+            await vi.waitFor(() => expect(window.webviewPanels).toHaveLength(1), { timeout: 10000 });
+            expect(operationStatuses(messages)).toEqual([]);
+            window.webviewPanels[0]?.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'Squashed feature' });
+            await vi.waitFor(() => expect(window.webviewPanels).toHaveLength(2), { timeout: 10000 });
+            expect(operationStatuses(messages)).toEqual([]);
+            window.webviewPanels[1]?.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'Merge feature (squashed)' });
+            await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce(), { timeout: 10000 });
+
+            expect(operationStatuses(messages)).toEqual([
+                GraphOperationStatus.Running, conflicts ? GraphOperationStatus.Conflict : GraphOperationStatus.Success,
+            ]);
+            expect(parent.gitTrim(['-C', subPath, 'rev-parse', 'feature'])).toBe(sourceHead);
+            if (conflicts) {
+                expect((await registry.worktrees(child.repoId)[0]!.getStatus()).conflicts.map((file) => file.filePath)).toEqual(['child.txt']);
+                expect(parent.gitTrim(['-C', subPath, 'rev-parse', 'HEAD'])).toBe(previousHead);
+            } else {
+                expect(parent.gitTrim(['-C', subPath, 'rev-parse', 'HEAD^1'])).toBe(previousHead);
+                expect(parent.gitTrim(['-C', subPath, 'rev-list', '--count', `${previousHead}..HEAD`])).toBe('2');
+                expect(parent.gitTrim(['-C', subPath, 'log', '-1', '--format=%s', 'HEAD^2'])).toBe('Squashed feature');
+            }
+        } finally {
+            for (const panel of window.webviewPanels) { panel.dispose(); }
+            releaseRefresh?.();
+            await request;
+            fixture.cleanup();
+        }
     });
 
     it('responds with the default branch and WIP for an initialized repository without commits', async () => {
@@ -812,6 +996,9 @@ function pushRuntime(outcome: GitPushOutcome, includeBranches: boolean): GitRunt
         async execute<TInput = unknown, TResult = unknown>(operation: SemanticGitOperation, _context: GitExecutionContext, _input: TInput): Promise<TResult> {
             if (includeBranches && operation === 'listBranches') {
                 return [branch({ upstream: undefined })] as TResult; // The fixture returns the result defined by this semantic operation.
+            }
+            if (operation === 'getStatus') {
+                return { staged: [], unstaged: [], conflicts: [], conflictState: 'none' } as TResult; // The fixture returns the result defined by this semantic operation.
             }
             if (operation === 'push' || operation === 'pushBranch') {
                 return outcome as TResult; // The fixture returns the result defined by this semantic operation.

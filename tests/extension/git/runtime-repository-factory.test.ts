@@ -9,7 +9,8 @@ import type { GitWorktree } from '@core/git/domain/git-worktree';
 import { stableRepoContextId } from '@extension/repositories/repo-context-id';
 import { CliGitRuntime } from '@extension/git/cli-git-runtime';
 import { GitCliBackend } from '@extension/git/git-cli-backend';
-import { createTempGitRepo, type TempGitRepo } from '@tests/helpers/git-repo';
+import { createSubmoduleFixture, createTempGitRepo, type TempGitRepo } from '@tests/helpers/git-repo';
+import { createSubmoduleRepoContext } from '@extension/repositories/repo-context-factory';
 
 describe('RuntimeRepositoryFactory', () => {
     const repos: TempGitRepo[] = [];
@@ -243,6 +244,41 @@ describe('RuntimeRepositoryFactory', () => {
             repoId: 'sub',
             kind: 'submodule',
         });
+    });
+
+    it('uses the submodule working directory for its main worktree instead of the git metadata directory', async () => {
+        const fixture = createSubmoduleFixture();
+        try {
+            const childPath = path.join(fixture.parent.cwd, fixture.subPath);
+            const context = createSubmoduleRepoContext(childPath, 'parent');
+            const factory = new RuntimeRepositoryFactory();
+            const repository = factory.createRepository(context);
+
+            expect((await repository.listWorktrees()).map((worktree) => worktree.path)).toEqual([childPath]);
+            expect((await factory.createWorktrees(context)).map((worktree) => worktree.path)).toEqual([childPath]);
+
+            const linkedPath = path.join(fixture.parent.cwd, 'child-linked');
+            fixture.parent.git(['-C', fixture.subPath, 'worktree', 'add', '-b', 'linked', linkedPath]);
+            const fromLinked = factory.createRepository({ ...context, cwd: linkedPath });
+            expect((await fromLinked.listWorktrees()).map((worktree) => worktree.path)).toEqual([childPath, linkedPath]);
+        } finally {
+            fixture.cleanup();
+        }
+    });
+
+    it.skipIf(process.platform === 'win32')('preserves spaces at the end of a submodule working directory', async () => {
+        const fixture = createSubmoduleFixture();
+        try {
+            const subPath = 'modules/child with space ';
+            fixture.parent.git(['mv', fixture.subPath, subPath]);
+            const childPath = path.join(fixture.parent.cwd, subPath);
+            const context = createSubmoduleRepoContext(childPath, 'parent');
+            const repository = new RuntimeRepositoryFactory().createRepository(context);
+
+            expect((await repository.listWorktrees()).map((worktree) => worktree.path)).toEqual([childPath]);
+        } finally {
+            fixture.cleanup();
+        }
     });
 });
 

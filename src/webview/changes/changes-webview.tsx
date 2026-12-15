@@ -125,6 +125,7 @@ export function ChangesWebview() {
         for (const submodulePath of state.expandedSubmodulePaths) {
             if (!knownSubmodulePaths.has(submodulePath)) { continue; }
             if (state.loadingSubmoduleStatusPaths.includes(submodulePath)) { continue; }
+            if (state.failedSubmoduleStatusPaths.includes(submodulePath)) { continue; }
             if (
                 Object.prototype.hasOwnProperty.call(state.submoduleStatusByPath, submodulePath)
                 && !state.staleSubmoduleStatusPaths.includes(submodulePath)
@@ -135,6 +136,7 @@ export function ChangesWebview() {
     }, [
         state.expandedSubmodulePaths,
         state.loadingSubmoduleStatusPaths,
+        state.failedSubmoduleStatusPaths,
         state.status.submodules,
         state.staleSubmoduleStatusPaths,
         state.submoduleStatusByPath,

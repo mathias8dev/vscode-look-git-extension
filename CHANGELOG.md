@@ -4,6 +4,25 @@ All notable changes to Look Git are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+#### Changes Panel
+- Refresh submodule conflicts and cached changes even when the parent repository status is unchanged, preserving updates received while a detail request is still loading
+- Stop retry loops after failed submodule status or stash file reads, and offer an explicit retry when submodule changes cannot be loaded
+
+#### Look Graph
+- Refresh submodule branches and worktrees when their parent graph snapshot is unchanged
+- Detect conflicts in the worktree targeted by Pull or branch updates, including commands that complete successfully but leave unresolved conflicts
+
+#### Git Operations
+- Start the merge loading indicator after confirming its options and commit messages, including both messages for Squash + no-ff, and finish it before refreshing other views
+- Report view refresh failures separately from completed Git operations
+- Prevent standard merges from waiting for a hidden Git editor, and allow plain squash merges when Git configuration disables fast-forwards
+
+#### Repo loading
+- Refresh registered submodule worktrees when branches, commits or worktree topology change, while reusing unchanged runtimes
+- Resolve the main submodule worktree to its working directory instead of displaying its Git metadata directory as a separate worktree
+
 ## [1.4.0] - 2026-11-26
 
 ### Added

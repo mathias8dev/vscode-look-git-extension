@@ -21,7 +21,7 @@ import type { RepositoryLocator, WorktreeLocator } from '@protocol/shared/repo';
 import type { GitStatus } from '@core/git/domain/git-status';
 import type { GitWorktree } from '@core/git/domain/git-worktree';
 import { summarizeStatusEntries } from '@core/parsing/parse-status';
-import type { GitRepository } from '@application/ports/git-topology';
+import type { GitRepository, Worktree } from '@application/ports/git-topology';
 import { GitPushOutcome } from '@application/ports/git-capabilities';
 import { GetGraphDataUseCase, type GraphDataResult, type GraphWorktreeWip } from '@application/usecases/graph/get-graph-data';
 import { GetCommitDetailsUseCase } from '@application/usecases/graph/get-commit-details';
@@ -66,6 +66,16 @@ interface BranchFilterInvalidation {
     readonly repository?: RepositoryLocator;
 }
 
+interface GraphCommandResult {
+    readonly outcome?: GitPushOutcome | false;
+    readonly repositoryUpdate?: { readonly invalidatedBranchFilter?: BranchFilterInvalidation };
+}
+
+interface OperationConflicts {
+    readonly worktree: Worktree;
+    readonly files: ReadonlySet<string>;
+}
+
 type LastGraphDataRequest = Pick<GraphDataRequest, 'repoId' | 'repository' | 'filters' | 'page'>;
 
 export class GraphMessageRouter {
@@ -97,14 +107,19 @@ export class GraphMessageRouter {
     async handle(msg: GraphWebviewToExtensionMessage): Promise<void> {
         const operation = graphOperationForMessage(msg);
         const operationId = operation ? this.nextOperationId() : undefined;
-        if (operation && operationId) {
-            this.postGraphOperation({ ...operation, operationId, status: GraphOperationStatus.Running });
-        }
-        let existingConflicts: ReadonlySet<string> | undefined;
+        const startOperation = () => {
+            if (operation && operationId) {
+                this.postGraphOperation({ ...operation, operationId, status: GraphOperationStatus.Running });
+            }
+        };
+        if (msg.type !== 'graph/branchCommand' || msg.command !== 'mergeInto') { startOperation(); }
+        let existingConflicts: OperationConflicts | undefined;
+        let result: GraphCommandResult | undefined;
 
         try {
             existingConflicts = await this.conflictFilesBeforeOperation(msg);
-            const outcome = await this.dispatch(msg);
+            result = await this.dispatch(msg, startOperation);
+            const outcome = result?.outcome;
             if (outcome === false) {
                 if (operationId) { this.postMessage({ type: 'graph/operationDismissed', operationId }); }
                 return;
@@ -113,7 +128,9 @@ export class GraphMessageRouter {
                 this.postGraphOperation({
                     ...operation,
                     operationId,
-                    status: outcome === undefined ? GraphOperationStatus.Success : pushOperationStatus(outcome),
+                    status: await this.detectOperationConflicts(msg, existingConflicts)
+                        ? GraphOperationStatus.Conflict
+                        : outcome === undefined ? GraphOperationStatus.Success : pushOperationStatus(outcome),
                 });
             }
         } catch (error) {
@@ -124,7 +141,7 @@ export class GraphMessageRouter {
             if (operation && operationId) {
                 if (await this.detectOperationConflicts(msg, existingConflicts, error)) {
                     this.postGraphOperation({ ...operation, operationId, status: GraphOperationStatus.Conflict });
-                    await this.refreshAfterError();
+                    await this.refreshAfterRepositoryMutation();
                     return;
                 }
                 this.postGraphOperation({ ...operation, operationId, status: GraphOperationStatus.Failed });
@@ -136,40 +153,44 @@ export class GraphMessageRouter {
                 notifyUser: shouldNotifyUserForError(msg),
             });
             if (shouldRefreshAfterFailedRepositoryMutation(msg)) {
-                await this.refreshAfterError();
+                await this.refreshAfterRepositoryMutation();
             }
+            return;
         }
+        if (result?.repositoryUpdate) { await this.refreshAfterRepositoryMutation(result.repositoryUpdate.invalidatedBranchFilter); }
     }
 
-    private async conflictFilesBeforeOperation(msg: GraphWebviewToExtensionMessage): Promise<ReadonlySet<string> | undefined> {
+    private async conflictFilesBeforeOperation(msg: GraphWebviewToExtensionMessage): Promise<OperationConflicts | undefined> {
         if (!shouldRefreshAfterFailedRepositoryMutation(msg)) { return undefined; }
-        const worktree = requireRuntimeWorktree(this.runtimeTargetsForRepository(repositoryOf(msg)));
-        return conflictFileSet(await worktree.getStatus());
+        const worktree = requireRuntimeWorktree(this.runtimeTargetsForMutation(msg));
+        return { worktree, files: conflictFileSet(await worktree.getStatus()) };
     }
 
     private async detectOperationConflicts(
         msg: GraphWebviewToExtensionMessage,
-        existingConflicts: ReadonlySet<string> | undefined,
-        error: unknown,
+        existingConflicts: OperationConflicts | undefined,
+        error?: unknown,
     ): Promise<boolean> {
         if (!existingConflicts) { return false; }
         try {
-            const worktree = requireRuntimeWorktree(this.runtimeTargetsForRepository(repositoryOf(msg)));
-            const status = await worktree.getStatus();
-            if (!hasNewConflicts(conflictFileSet(status), existingConflicts)) { return false; }
-            const payload = createErrorPayload(error, {
-                code: errorCodeFor(msg),
-                operation: msg.type,
-                recoverable: true,
-            });
-            appendErrorToOutput(payload.error, 'graph');
+            const status = await existingConflicts.worktree.getStatus();
+            if (!hasNewConflicts(conflictFileSet(status), existingConflicts.files)) { return false; }
+            if (error !== undefined) {
+                const payload = createErrorPayload(error, {
+                    code: errorCodeFor(msg),
+                    operation: msg.type,
+                    recoverable: true,
+                });
+                appendErrorToOutput(payload.error, 'graph');
+            }
             return true;
-        } catch {
+        } catch (statusError) {
+            this.postGraphError(statusError, { operation: 'graph/conflictStatus', code: 'refreshFailed' });
             return false;
         }
     }
 
-    private async dispatch(msg: GraphWebviewToExtensionMessage): Promise<GitPushOutcome | false | undefined> {
+    private async dispatch(msg: GraphWebviewToExtensionMessage, onMergeStarted: () => void): Promise<GraphCommandResult | undefined> {
         switch (msg.type) {
             case 'graph/ready':
                 break;
@@ -296,11 +317,10 @@ export class GraphMessageRouter {
             }
 
             case 'graph/repositoryCommand':
-                await this.handleRepositoryCommand(msg);
-                break;
+                return this.handleRepositoryCommand(msg);
 
             case 'graph/branchCommand':
-                return this.handleBranchCommand(msg);
+                return this.handleBranchCommand(msg, onMergeStarted);
 
             case 'graph/tagCommand':
                 return this.handleTagCommand(msg);
@@ -326,8 +346,7 @@ export class GraphMessageRouter {
                 return this.handleWorktreeCommand(msg);
 
             case 'graph/commitCommand':
-                await this.handleCommitCommand(msg);
-                break;
+                return this.handleCommitCommand(msg);
 
             case 'graph/compareBranches':
                 if (!this.extensionUri) { throw new Error('The extension URI is required to open branch comparison.'); }
@@ -471,7 +490,7 @@ export class GraphMessageRouter {
 
         void this.buildGraphSubmodules(targetRepository, ctrl.signal)
             .then((submodules) => {
-                if (this.pending.get(key) !== ctrl || submodules.length === 0) { return; }
+                if (ctrl.signal.aborted || this.pending.get(key) !== ctrl || submodules.length === 0) { return; }
                 this.postMessage({
                     type: 'graph/submodulesPush',
                     repoId,
@@ -493,9 +512,8 @@ export class GraphMessageRouter {
 
     private postGraphDataPushIfChanged(repoId: string, repository: RepositoryLocator | undefined, data: GraphData): void {
         const key = graphRequestKey(repoId, repository, 'replace');
-        if (this.graphDataPoster.postIfChanged(key, data, { type: 'graph/dataPush', repoId, data })) {
-            this.requestGraphSubmoduleHydration(repoId, repository, data);
-        }
+        this.graphDataPoster.postIfChanged(key, data, { type: 'graph/dataPush', repoId, data });
+        this.requestGraphSubmoduleHydration(repoId, repository, data);
     }
 
     private postEmptyGraphDataIfChanged(): void {
@@ -536,6 +554,7 @@ export class GraphMessageRouter {
                 ]);
                 return toProtocolGraphSubmodule({ path: submodule.path, status: submodule.status, branches, worktrees }, submoduleRepository);
             } catch (error) {
+                if (isAbortError(error)) { throw error; }
                 this.postGraphError(error, {
                     operation: `graph/submoduleRepository:${submodule.path}`,
                     code: 'optionalDataUnavailable',
@@ -596,42 +615,46 @@ export class GraphMessageRouter {
         return resolveNestedRepositoryPaths(worktreePath, untrackedPaths, knownRepositoryPaths, signal);
     }
 
-    private async handleRepositoryCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/repositoryCommand' }>): Promise<void> {
+    private async handleRepositoryCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/repositoryCommand' }>): Promise<GraphCommandResult> {
         const runtimeRepo = this.requireRuntimeRepositoryForRequest(msg.repository);
         switch (msg.command) {
             case 'fetch':
                 await runtimeRepo.fetchAll({});
                 break;
         }
-        await this.refreshAfterRepositoryChange();
+        return { repositoryUpdate: {} };
     }
 
-    private async handleBranchCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/branchCommand' }>): Promise<GitPushOutcome | false | undefined> {
+    private async handleBranchCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/branchCommand' }>, onMergeStarted: () => void): Promise<GraphCommandResult> {
         const runtimeTargets = this.runtimeTargetsForRepository(msg.repository);
         const repo = requireRuntimeRepository(runtimeTargets);
-        const result = await runBranchCommand(repo, msg.command, msg.branch, msg.isRemote, undefined, runtimeTargets, this.extensionUri, this.storageUri);
-        if (!result.shouldRefresh) { return result.pushOutcome ?? false; }
+        const result = await runBranchCommand(repo, msg.command, msg.branch, msg.isRemote, undefined, runtimeTargets, this.extensionUri, this.storageUri, undefined, onMergeStarted);
+        if (!result.shouldRefresh) { return { outcome: result.pushOutcome ?? false }; }
         // `delete` removes the branch and `rename` frees its old name; if the graph is
         // filtered to that branch, the next reload would query a now-missing ref, so the
         // webview has to drop the filter first.
         const invalidatesBranchFilter = msg.command === 'delete' || msg.command === 'rename';
-        await this.refreshAfterRepositoryChange(invalidatesBranchFilter
-            ? { branch: msg.branch, repository: msg.repository }
-            : undefined);
-        return result.pushOutcome ?? (msg.command === 'push' ? GitPushOutcome.NotPushed : undefined);
+        return {
+            outcome: result.pushOutcome ?? (msg.command === 'push' ? GitPushOutcome.NotPushed : undefined),
+            repositoryUpdate: invalidatesBranchFilter
+                ? { invalidatedBranchFilter: { branch: msg.branch, repository: msg.repository } }
+                : {},
+        };
     }
 
-    private async handleWorktreeCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/worktreeCommand' }>): Promise<GitPushOutcome | false | undefined> {
+    private async handleWorktreeCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/worktreeCommand' }>): Promise<GraphCommandResult> {
         const runtimeTargets = msg.path
             ? this.runtimeTargetsForWorktree(msg.repository, msg.worktree, msg.path)
             : this.runtimeTargetsForRepository(msg.repository);
         const repo = requireRuntimeRepository(runtimeTargets);
         const result = await runWorktreeCommand(repo, msg.command, msg.path, runtimeTargets);
-        if (result.shouldRefresh) { await this.refreshAfterRepositoryChange(); }
-        return result.pushOutcome ?? (result.shouldRefresh ? undefined : false);
+        return {
+            outcome: result.pushOutcome ?? (result.shouldRefresh ? undefined : false),
+            ...(result.shouldRefresh ? { repositoryUpdate: {} } : {}),
+        };
     }
 
-    private async handleTagCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/tagCommand' }>): Promise<false | undefined> {
+    private async handleTagCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/tagCommand' }>): Promise<GraphCommandResult> {
         const targets = this.runtimeTargetsForRepository(msg.repository);
         const repository = requireRuntimeRepository(targets);
         const key = `tagCommand:${repository.repoId}`;
@@ -641,9 +664,9 @@ export class GraphMessageRouter {
         try {
             const changed = await runTagCommand(repository, requireRuntimeWorktree(targets), msg.command, msg.tag, controller.signal);
             controller.signal.throwIfAborted();
-            if (!changed) { return false; }
+            if (!changed) { return { outcome: false }; }
             if (msg.command === TagCommand.Push || msg.command === TagCommand.Delete) { this.postMessage({ type: 'graph/tagStatusInvalidated', ...repositoryMessageProperty(msg.repository) }); }
-            await this.refreshAfterRepositoryChange();
+            return { repositoryUpdate: {} };
         } catch (error) {
             // Remote deletion can succeed before a local deletion fails.
             if (msg.command === TagCommand.Delete) { this.postMessage({ type: 'graph/tagStatusInvalidated', ...repositoryMessageProperty(msg.repository) }); }
@@ -653,10 +676,10 @@ export class GraphMessageRouter {
         }
     }
 
-    private async handleCommitCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/commitCommand' }>): Promise<void> {
+    private async handleCommitCommand(msg: Extract<GraphWebviewToExtensionMessage, { readonly type: 'graph/commitCommand' }>): Promise<GraphCommandResult | undefined> {
         const runtimeTargets = this.runtimeTargetsForRepository(msg.repository);
         const shouldRefresh = await runCommitCommand(requireRuntimeRepository(runtimeTargets), msg.command, msg.hash, msg.hashes, undefined, undefined, undefined, diffExplanationScopeFor(msg.repository), this.extensionUri, this.storageUri, undefined, runtimeTargets);
-        if (shouldRefresh) { await this.refreshAfterRepositoryChange(); }
+        if (shouldRefresh) { return { repositoryUpdate: {} }; }
     }
 
     private runtimeTargetsForRepository(repository: RepositoryLocator | undefined): RuntimeCommandTargets {
@@ -679,6 +702,19 @@ export class GraphMessageRouter {
         } catch {
             return {};
         }
+    }
+
+    private runtimeTargetsForMutation(msg: GraphWebviewToExtensionMessage): RuntimeCommandTargets {
+        if (msg.type === 'graph/worktreeCommand' && msg.path) {
+            return this.runtimeTargetsForWorktree(msg.repository, msg.worktree, msg.path);
+        }
+        const targets = this.runtimeTargetsForRepository(repositoryOf(msg));
+        if (msg.type === 'graph/branchCommand'
+            && (msg.command === 'pullBranchWorktree' || msg.command === 'update' || msg.command === 'push')) {
+            const worktree = targets.worktrees?.find((candidate) => candidate.branch?.replace(/^refs\/heads\//, '') === msg.branch);
+            if (worktree) { return { ...targets, worktree }; }
+        }
+        return targets;
     }
 
     private runtimeTargetsForWorktree(
@@ -751,12 +787,12 @@ export class GraphMessageRouter {
         await this.onRepositoryUpdated();
     }
 
-    private async refreshAfterError(): Promise<void> {
+    private async refreshAfterRepositoryMutation(invalidatedBranchFilter?: BranchFilterInvalidation): Promise<void> {
         try {
-            await this.refreshAfterRepositoryChange();
+            await this.refreshAfterRepositoryChange(invalidatedBranchFilter);
         } catch (error) {
             this.postGraphError(error, {
-                operation: 'graph/refreshAfterError',
+                operation: 'graph/refreshAfterRepositoryMutation',
                 code: 'refreshFailed',
             });
         }
@@ -887,6 +923,8 @@ function shouldRefreshAfterFailedRepositoryMutation(msg: GraphWebviewToExtension
             return msg.command === 'checkoutRebaseOnto'
                 || msg.command === 'rebaseOnto'
                 || msg.command === 'mergeInto'
+                || msg.command === 'pullBranchWorktree'
+                || msg.command === 'push'
                 || (msg.command === 'update' && !msg.isRemote);
         case 'graph/commitCommand':
             return msg.command === 'cherryPick'

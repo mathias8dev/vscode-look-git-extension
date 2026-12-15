@@ -59,6 +59,7 @@ export interface ChangesState {
     readonly submoduleStatusByPath: Readonly<Record<string, SubmoduleStatusData>>;
     readonly staleSubmoduleStatusPaths: readonly string[];
     readonly loadingSubmoduleStatusPaths: readonly string[];
+    readonly failedSubmoduleStatusPaths: readonly string[];
     readonly expandedSubmoduleStashKeys: readonly string[];
     readonly submoduleStashFilesByKey: Readonly<Record<string, readonly StashFileEntry[]>>;
 }
@@ -143,6 +144,7 @@ export function createInitialChangesState(preferences: ChangesStatePreferences =
         submoduleStatusByPath: {},
         staleSubmoduleStatusPaths: [],
         loadingSubmoduleStatusPaths: [],
+        failedSubmoduleStatusPaths: [],
         expandedSubmoduleStashKeys: [],
         submoduleStashFilesByKey: {},
     };
@@ -215,7 +217,12 @@ export function reduceChangesState(state: ChangesState, action: ChangesAction): 
         case 'toggleSubmodule':
             return { ...state, expandedSubmodulePaths: toggledPath(state.expandedSubmodulePaths, action.path) };
         case 'requestSubmoduleStatus':
-            return { ...state, loadingSubmoduleStatusPaths: addedPath(state.loadingSubmoduleStatusPaths, action.path) };
+            return {
+                ...state,
+                loadingSubmoduleStatusPaths: addedPath(state.loadingSubmoduleStatusPaths, action.path),
+                staleSubmoduleStatusPaths: state.staleSubmoduleStatusPaths.filter((path) => path !== action.path),
+                failedSubmoduleStatusPaths: state.failedSubmoduleStatusPaths.filter((path) => path !== action.path),
+            };
         case 'toggleSubmoduleStash':
             return { ...state, expandedSubmoduleStashKeys: toggledPath(state.expandedSubmoduleStashKeys, action.key) };
         case 'navigateRepository':
@@ -235,6 +242,16 @@ export function getChangeCount(status: StatusData): number {
 
 function reduceMessage(state: ChangesState, message: ChangesExtensionToWebviewMessage): ChangesState {
     switch (message.type) {
+        case 'changes/submoduleStatusesInvalidated':
+            return {
+                ...state,
+                failedSubmoduleStatusPaths: [],
+                staleSubmoduleStatusPaths: uniquePaths([
+                    ...state.staleSubmoduleStatusPaths,
+                    ...Object.keys(state.submoduleStatusByPath),
+                    ...state.expandedSubmodulePaths,
+                ]),
+            };
         case 'changes/statusData': {
             const submodulePaths = new Set(message.data.submodules.map((submodule) => submodule.path));
             const expandedSubmodulePaths = keepKnownPaths(state.expandedSubmodulePaths, submodulePaths);
@@ -257,9 +274,11 @@ function reduceMessage(state: ChangesState, message: ChangesExtensionToWebviewMe
                 submoduleStatusByPath: keepKnownRecord(state.submoduleStatusByPath, submodulePaths),
                 staleSubmoduleStatusPaths: uniquePaths([
                     ...keepKnownPaths(state.staleSubmoduleStatusPaths, submodulePaths),
+                    ...keepKnownPaths(Object.keys(state.submoduleStatusByPath), submodulePaths),
                     ...expandedSubmodulePaths,
                 ]),
                 loadingSubmoduleStatusPaths: keepKnownPaths(state.loadingSubmoduleStatusPaths, submodulePaths),
+                failedSubmoduleStatusPaths: [],
                 expandedSubmoduleStashKeys: keepKnownSubmoduleStashKeys(state.expandedSubmoduleStashKeys, submodulePaths),
                 submoduleStashFilesByKey: keepKnownSubmoduleStashFilesByPath(state.submoduleStashFilesByKey, submodulePaths),
                 submoduleCommitFeedbackByPath: keepKnownRecord(state.submoduleCommitFeedbackByPath, submodulePaths),
@@ -293,6 +312,9 @@ function reduceMessage(state: ChangesState, message: ChangesExtensionToWebviewMe
                 loadingSubmoduleStatusPaths: failedSubmodulePath
                     ? state.loadingSubmoduleStatusPaths.filter((path) => path !== failedSubmodulePath)
                     : state.loadingSubmoduleStatusPaths,
+                failedSubmoduleStatusPaths: failedSubmodulePath && isKnownSubmodulePath(state.status, failedSubmodulePath)
+                    ? addedPath(state.failedSubmoduleStatusPaths, failedSubmodulePath)
+                    : state.failedSubmoduleStatusPaths,
             };
         }
         case 'changes/generatedCommitMessage':
@@ -392,8 +414,8 @@ function reduceMessage(state: ChangesState, message: ChangesExtensionToWebviewMe
             return {
                 ...state,
                 error: undefined,
-                staleSubmoduleStatusPaths: state.staleSubmoduleStatusPaths.filter((path) => path !== message.path),
                 loadingSubmoduleStatusPaths: state.loadingSubmoduleStatusPaths.filter((path) => path !== message.path),
+                failedSubmoduleStatusPaths: state.failedSubmoduleStatusPaths.filter((path) => path !== message.path),
                 expandedSubmoduleStashKeys: keepKnownStashKeysForPath(
                     state.expandedSubmoduleStashKeys,
                     message.path,

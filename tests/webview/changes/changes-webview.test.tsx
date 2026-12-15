@@ -393,6 +393,61 @@ describe('ChangesWebview', () => {
         expect(submoduleStatusRequests(api.messages).length).toBe(1);
     });
 
+    it('waits for an explicit retry or refresh after a submodule status failure', async () => {
+        const api = createMockVsCodeApi();
+        const { ChangesWebview } = await import('@webview/changes/changes-webview');
+        render(<ChangesWebview />);
+        sendStatusDataWithSubmodule();
+        fireEvent.click(await screen.findByRole('button', { name: 'Show changes' }));
+        await waitFor(() => expect(submoduleStatusRequests(api.messages)).toHaveLength(1));
+
+        act(() => sendToWebview({
+            type: 'changes/error', requestId: 'changes:submodule-status:modules/lib', message: 'Cannot read submodule status',
+            error: { code: 'gitOperationFailed', message: 'Cannot read submodule status', recoverable: true },
+        }));
+        await nextTick();
+        expect(submoduleStatusRequests(api.messages)).toHaveLength(1);
+        expect(screen.getByRole('alert')).toHaveTextContent('Cannot read submodule status');
+
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        await waitFor(() => expect(submoduleStatusRequests(api.messages)).toHaveLength(2));
+    });
+
+    it('reloads invalidated submodule details and displays rebase conflicts without another parent snapshot', async () => {
+        const api = createMockVsCodeApi();
+        const { ChangesWebview } = await import('@webview/changes/changes-webview');
+        render(<ChangesWebview />);
+        sendStatusDataWithSubmodule();
+        fireEvent.click(await screen.findByRole('button', { name: 'Show changes' }));
+        await waitFor(() => expect(submoduleStatusRequests(api.messages)).toHaveLength(1));
+        act(() => sendToWebview({
+            type: 'changes/submoduleStatusData', requestId: 'changes:submodule-status:modules/lib', path: 'modules/lib',
+            data: {
+                staged: [], unstaged: [{ indexStatus: ' ', workTreeStatus: 'M', filePath: 'src/inner.ts' }],
+                conflicts: [], conflictState: ConflictState.None, stashes: [],
+            },
+        }));
+
+        act(() => sendToWebview({ type: 'changes/submoduleStatusesInvalidated' }));
+        await waitFor(() => expect(submoduleStatusRequests(api.messages)).toHaveLength(2));
+        expect(screen.getByTitle('src/inner.ts')).toBeInTheDocument();
+        act(() => sendToWebview({ type: 'changes/submoduleStatusesInvalidated' }));
+        await nextTick();
+        expect(submoduleStatusRequests(api.messages)).toHaveLength(2);
+        act(() => sendToWebview({
+            type: 'changes/submoduleStatusData', requestId: 'changes:submodule-status:modules/lib', path: 'modules/lib',
+            data: {
+                staged: [], unstaged: [],
+                conflicts: [{ indexStatus: 'U', workTreeStatus: 'U', filePath: 'src/inner.ts' }],
+                conflictState: ConflictState.Rebase, stashes: [],
+            },
+        }));
+
+        expect(await screen.findByLabelText('Operation in progress')).toHaveTextContent('Rebase in progress');
+        expect(screen.getByTitle('src/inner.ts')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+    });
+
     it('keeps expanded stashes open after status refreshes and reloads missing files', async () => {
         const api = createMockVsCodeApi();
         const { ChangesWebview } = await import('@webview/changes/changes-webview');

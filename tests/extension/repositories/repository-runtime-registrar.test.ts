@@ -41,6 +41,30 @@ describe('RepositoryRuntimeRegistrar', () => {
         expect(registry.resolveRepository({ repoId: context.id, kind: 'main', path: '/repo' })).toBeDefined();
     });
 
+    it('refreshes submodule branches and linked worktrees even when the parent gitlink has not changed', async () => {
+        const fixture = createSubmoduleFixture();
+        try {
+            const registry = new RepositoryRegistry();
+            const registrar = new RepositoryRuntimeRegistrar();
+            const context = createRepoContext(fixture.parent.cwd);
+            await registrar.registerContext(registry, context);
+            const child = registry.repositories().find((repository) => repository.kind === 'submodule');
+            if (!child) { throw new Error('Expected registered submodule.'); }
+            fixture.parent.git(['-C', fixture.subPath, 'checkout', '-b', 'new-branch']);
+            const linkedPath = path.join(fixture.parent.cwd, 'child-linked');
+            fixture.parent.git(['-C', fixture.subPath, 'worktree', 'add', '-b', 'linked-branch', linkedPath]);
+
+            await registrar.refreshContext(registry, context);
+
+            expect(registry.worktrees(child.repoId)).toEqual(expect.arrayContaining([
+                expect.objectContaining({ path: child.cwd, branch: 'new-branch' }),
+                expect.objectContaining({ path: linkedPath, branch: 'refs/heads/linked-branch' }),
+            ]));
+        } finally {
+            fixture.cleanup();
+        }
+    });
+
     it('registers the selected repository and initialized submodule repositories', async () => {
         const runtime = runtimeWithSubmodules([
             { path: 'modules/auth-kit', status: ' ' },

@@ -164,8 +164,8 @@ describe('CliGitRuntime', () => {
         await runtime.execute('merge', context, { ref: 'feature/api', options: { strategy: MergeStrategy.Squash } });
 
         expect(calls).toEqual([
-            ['merge', 'feature/ui'],
-            ['merge', '--squash', 'feature/api'],
+            ['merge', '--no-edit', 'feature/ui'],
+            ['merge', '--no-edit', '--squash', '--ff', 'feature/api'],
         ]);
     });
 

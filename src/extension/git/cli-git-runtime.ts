@@ -198,7 +198,7 @@ const CLI_HANDLERS: Partial<Record<SemanticGitOperation, CliSemanticHandler>> = 
         return parseRemoteTagRefs(textOutput(output));
     },
     listWorktrees: async (_input, runProcess, context, signal) => {
-        return await queryWorktrees(readonlyRawExec(runProcess, context), signal);
+        return await queryWorktrees(readonlyRawExec(runProcess, context), { resolveMainWorktreePath: context.kind === 'submodule' }, signal);
     },
     addWorktree: async (input, runProcess, context, signal) => {
         await addWorktree(
@@ -437,7 +437,7 @@ const CLI_HANDLERS: Partial<Record<SemanticGitOperation, CliSemanticHandler>> = 
     compareWithWorkingTree: async (input, runProcess, context, signal) => {
         const baseRef = requiredStringField(input, 'baseRef');
         const worktreePath = requiredStringField(input, 'worktree');
-        const worktrees = await queryWorktrees(readonlyRawExec(runProcess, context), signal);
+        const worktrees = await queryWorktrees(readonlyRawExec(runProcess, context), { resolveMainWorktreePath: context.kind === 'submodule' }, signal);
         if (!worktrees.some(worktree => samePath(worktree.path, worktreePath))) { throw new Error(`Unknown worktree: ${worktreePath}`); }
         const worktreeContext = { ...context, cwd: worktreePath };
         const options = objectField(input, 'options');
@@ -1295,14 +1295,15 @@ function restorePathsArgs(input: unknown): readonly string[] {
 }
 
 function mergeArgs(input: unknown): readonly string[] {
-    const args = ['merge'];
+    const args = ['merge', '--no-edit'];
     const options = objectField(input, 'options');
     switch (optionalStringField(options, 'strategy')) {
         case undefined: break;
         case MergeStrategy.FastForward: args.push('--ff'); break;
         case MergeStrategy.FastForwardOnly: args.push('--ff-only'); break;
         case MergeStrategy.NoFastForward: args.push('--no-ff'); break;
-        case MergeStrategy.Squash: args.push('--squash'); break;
+        // Plain squash rejects inherited no-ff settings; SquashNoFastForward has its own handler.
+        case MergeStrategy.Squash: args.push('--squash', '--ff'); break;
         default: throw new Error('Unsupported merge strategy.');
     }
     if (booleanOption(options, 'noCommit')) { args.push('--no-commit'); }

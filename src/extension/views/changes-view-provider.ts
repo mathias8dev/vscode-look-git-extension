@@ -757,7 +757,11 @@ export class ChangesViewProvider implements vscode.WebviewViewProvider {
     }
 
     private postStatusDataIfChanged(message: ReturnType<typeof buildStatusData>): void {
-        this.statusDataPoster.postIfChanged(ACTIVE_STATUS_DATA_KEY, message.data, message);
+        const posted = this.statusDataPoster.postIfChanged(ACTIVE_STATUS_DATA_KEY, message.data, message);
+        // A submodule's files and rebase state can change while its parent status stays identical.
+        if (!posted && message.data.submodules.length > 0) {
+            this.postMessage({ type: 'changes/submoduleStatusesInvalidated' });
+        }
     }
 
     private async loadChangesStatus(signal?: AbortSignal, onStatus?: (status: GitStatus) => void): Promise<RuntimeChangesStatusResult & { readonly worktree: Worktree }> {

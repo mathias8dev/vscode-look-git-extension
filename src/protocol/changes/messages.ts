@@ -77,6 +77,10 @@ export interface SubmoduleStatusResponse {
     readonly data: SubmoduleStatusData;
 }
 
+export interface SubmoduleStatusesInvalidatedPush {
+    readonly type: 'changes/submoduleStatusesInvalidated';
+}
+
 export interface SubmoduleStashFilesResponse {
     readonly type: 'changes/submoduleStashFiles';
     readonly requestId: RequestId;
@@ -388,6 +392,7 @@ export type ChangesExtensionToWebviewMessage =
     | SubmoduleCommitMessagePresetPush
     | StashFilesResponse
     | SubmoduleStatusResponse
+    | SubmoduleStatusesInvalidatedPush
     | SubmoduleStashFilesResponse
     | ApplyViewModePush
     | ApplySortModePush
