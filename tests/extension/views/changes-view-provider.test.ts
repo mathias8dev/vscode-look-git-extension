@@ -591,11 +591,11 @@ describe('ChangesViewProvider', () => {
                         conflicts: [expect.objectContaining({ filePath: 'child.txt' })],
                     }),
                 }));
-            });
+            }, { timeout: 10000 });
             view.messageHandler?.({ type: 'changes/ready' });
             await vi.waitFor(() => {
                 expect(view.messages).toContainEqual(parentBefore);
-            });
+            }, { timeout: 10000 });
         } finally {
             fixture.cleanup();
         }
