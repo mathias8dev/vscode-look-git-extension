@@ -45,6 +45,28 @@ describe('GitCliBackend', () => {
             .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining('fatal:') });
     });
 
+    it('does not retry a read error merely because the requested filename contains index.lock', async () => {
+        const r = repo();
+        r.commitFile('base.txt', 'base\n', 'base');
+        r.write('index.lock', 'ordinary untracked file\n');
+        const retryDelays: number[] = [];
+        const originalSetTimeout = globalThis.setTimeout;
+        const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) => {
+            if (delay === 80 || delay === 160) {
+                retryDelays.push(delay);
+                return originalSetTimeout(callback, 0, ...args);
+            }
+            return originalSetTimeout(callback, delay, ...args);
+        });
+        try {
+            await expect(new GitCliBackend(r.cwd, 2).run(['show', 'HEAD:index.lock']))
+                .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining('index.lock') });
+            expect(retryDelays).toEqual([]);
+        } finally {
+            timer.mockRestore();
+        }
+    });
+
     it('cancels a running streamed read', async () => {
         const r = repo();
         const wrapper = path.join(r.cwd, 'slow-git.js');

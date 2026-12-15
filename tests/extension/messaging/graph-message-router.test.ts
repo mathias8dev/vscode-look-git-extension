@@ -169,6 +169,67 @@ describe('GraphMessageRouter', () => {
         expect(executeGraphData).toHaveBeenCalledTimes(2);
     });
 
+    it.each(['silent', 'requested', 'first'] as const)('coalesces updates received during a pending %s graph read into a fresh follow-up', async (kind) => {
+        const registry = new RepositoryRegistry();
+        registerRuntimeRepository(registry, neverRuntime());
+        const getGraphData = new GetGraphDataUseCase();
+        let finishRead: ((data: GraphDataResult) => void) | undefined;
+        let notifyReadStarted: (() => void) | undefined;
+        const read = new Promise<GraphDataResult>((resolve) => { finishRead = resolve; });
+        const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve; });
+        const execute = vi.spyOn(getGraphData, 'execute');
+        if (kind !== 'first') { execute.mockResolvedValueOnce(graphDataResult()); }
+        execute.mockImplementationOnce(async () => { notifyReadStarted?.(); return read; })
+            .mockResolvedValue(graphDataResult({ currentUser: 'latest state' }));
+        const messages: GraphExtensionToWebviewMessage[] = [];
+        const router = new GraphMessageRouter(
+            repositoryAccessor({ id: 'repo-id', cwd: '/repo', kind: RepoKind.Main, label: 'repo' }),
+            (message) => { messages.push(message); }, async () => {}, getGraphData,
+            undefined, undefined, undefined, undefined, registry,
+        );
+        const request = { type: 'graph/dataRequest', requestId: 'initial', repoId: 'repo-id', filters: {}, page: { offset: 0, limit: 30 } } as const;
+        if (kind !== 'first') { await router.handle(request); }
+        const pending = kind === 'silent' ? router.refreshGraphData() : router.handle({ ...request, requestId: 'reload' });
+        await readStarted;
+        await router.refreshGraphData();
+        await router.refreshGraphData();
+        finishRead?.(graphDataResult({ currentUser: 'outdated state' }));
+        await pending;
+
+        expect(execute).toHaveBeenCalledTimes(kind === 'first' ? 2 : 3);
+        expect(messages).toContainEqual(expect.objectContaining({ type: 'graph/dataPush', data: expect.objectContaining({ currentUser: 'latest state' }) }));
+    });
+
+    it('drops queued refreshes and late data when resetting a read whose use case does not reject on abort', async () => {
+        const registry = new RepositoryRegistry();
+        registerRuntimeRepository(registry, neverRuntime());
+        const getGraphData = new GetGraphDataUseCase();
+        let finishRead: ((data: GraphDataResult) => void) | undefined;
+        let notifyReadStarted: (() => void) | undefined;
+        const read = new Promise<GraphDataResult>((resolve) => { finishRead = resolve; });
+        const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve; });
+        const execute = vi.spyOn(getGraphData, 'execute').mockResolvedValueOnce(graphDataResult())
+            .mockImplementationOnce(async () => { notifyReadStarted?.(); return read; });
+        const messages: GraphExtensionToWebviewMessage[] = [];
+        const router = new GraphMessageRouter(
+            repositoryAccessor({ id: 'repo-id', cwd: '/repo', kind: RepoKind.Main, label: 'repo' }),
+            (message) => { messages.push(message); }, async () => {}, getGraphData,
+            undefined, undefined, undefined, undefined, registry,
+        );
+        const request = { type: 'graph/dataRequest', requestId: 'initial', repoId: 'repo-id', filters: {}, page: { offset: 0, limit: 30 } } as const;
+        await router.handle(request);
+        messages.length = 0;
+        const pending = router.handle({ ...request, requestId: 'cancelled' });
+        await readStarted;
+        await router.refreshGraphData();
+        router.resetRefreshCache();
+        finishRead?.(graphDataResult({ currentUser: 'cancelled state' }));
+        await pending;
+
+        expect(messages).toEqual([]);
+        expect(execute).toHaveBeenCalledTimes(2);
+    });
+
     it.each([false, true])('removes server-deleted branches after fetch and recovers an active branch filter: %s', async filtered => {
         const fixture = createRemoteWorkflowFixture();
         repos.push(fixture.local, fixture.remote, fixture.seed);

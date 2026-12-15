@@ -11,6 +11,8 @@ import { pickMergeOptions, pickPullOptions, pickRebaseOptions, pickStashOptions 
 import * as vscode from 'vscode';
 import * as path from 'path';
 import type { GitStash, GitStatus, GitStatusEntry } from '@core/git/domain/git-status';
+import type { RepoContext } from '@core/git/domain/repo-context';
+import { appendErrorToOutput } from '@extension/messaging/error-output-channel';
 import type { GitSubmodule } from '@core/git/domain/git-worktree';
 import type { ChangesOperationStatusPush, ChangesSortPreference, ChangesToolbarCommand, ChangesViewPreference, ChangesWebviewToExtensionMessage, ChangesExtensionToWebviewMessage } from '@protocol/changes/messages';
 import { CommitMode, ConflictState, RepositoryState } from '@protocol/changes/types';
@@ -76,14 +78,15 @@ export class ChangesMessageRouter {
     }
 
     async handle(msg: ChangesWebviewToExtensionMessage): Promise<void> {
+        const context = this.repositories.currentContext;
         try {
-            await this.dispatch(msg);
+            await this.dispatch(msg, context);
         } catch (error) {
             this.postChangesError(error, {
                 requestId: requestIdOf(msg),
                 operation: msg.type,
                 code: errorCodeFor(msg),
-            });
+            }, context ?? null);
             if (msg.type === 'changes/getSubmoduleStatus' || msg.type === 'changes/getStashFiles' || msg.type === 'changes/getSubmoduleStashFiles') { return; }
             try {
                 await this.refresh();
@@ -96,7 +99,11 @@ export class ChangesMessageRouter {
         }
     }
 
-    private async dispatch(msg: ChangesWebviewToExtensionMessage): Promise<void> {
+    private async dispatch(msg: ChangesWebviewToExtensionMessage, context: RepoContext | undefined): Promise<void> {
+        const knownSubmodulePaths = this.knownSubmodulePaths;
+        const knownSubmodulePath = (value: string) => this.requireKnownSubmodulePath(value, context, knownSubmodulePaths);
+        const postMessage = (message: ChangesExtensionToWebviewMessage) => this.postForContext(message, context);
+        const postError: typeof this.postChangesError = (error, options) => this.postChangesError(error, options, context ?? null);
         switch (msg.type) {
             case 'changes/ready':
                 await this.refresh();
@@ -111,12 +118,13 @@ export class ChangesMessageRouter {
                 return;
 
             case 'changes/toolbarCommand':
-                await this.handleToolbarCommand(msg.command);
+                await this.handleToolbarCommand(msg.command, context);
                 return;
         }
 
-        const currentRuntimeWorktree = () => this.requireCurrentRuntimeWorktree();
-        const repoRoot = () => this.requireCurrentRepoRoot();
+        if (!context) { throw new Error('Runtime repository context is required for this operation.'); }
+        const currentRuntimeWorktree = () => this.requireCurrentRuntimeWorktree(context);
+        const repoRoot = () => this.requireCurrentRepoRoot(context);
 
         switch (msg.type) {
 
@@ -141,7 +149,7 @@ export class ChangesMessageRouter {
                 break;
 
             case 'changes/stageAll':
-                await this.stageAllVisibleChanges(currentRuntimeWorktree());
+                await this.stageAllVisibleChanges(currentRuntimeWorktree(), context);
                 await this.refreshAfterRepositoryUpdate();
                 break;
 
@@ -181,12 +189,12 @@ export class ChangesMessageRouter {
                     try {
                         await currentRuntimeWorktree().unstageAll();
                     } catch (error) {
-                        this.postChangesError(error, {
+                        postError(error, {
                             operation: 'changes/discardAll:unstage',
                             code: 'gitOperationFailed',
                         });
                     }
-                    const status = this.visibleStatus(await currentRuntimeWorktree().getStatus());
+                    const status = this.visibleStatus(await currentRuntimeWorktree().getStatus(), context);
                     for (const entry of status.unstaged) {
                         await discardRuntimeFile(currentRuntimeWorktree(), entry.filePath);
                     }
@@ -240,7 +248,7 @@ export class ChangesMessageRouter {
             case 'changes/commit': {
                 const message = msg.message.trim();
                 if (!message) {
-                    this.postMessage({
+                    postMessage({
                         type: 'changes/commitResult',
                         status: CommitResultStatus.Failed,
                         ...createErrorPayload(new Error('Commit message cannot be empty.'), {
@@ -251,7 +259,7 @@ export class ChangesMessageRouter {
                     });
                     return;
                 }
-                this.postMessage({ type: 'changes/commitResult', status: CommitResultStatus.Running });
+                postMessage({ type: 'changes/commitResult', status: CommitResultStatus.Running });
                 try {
                     switch (msg.mode) {
                         case CommitMode.Amend:
@@ -259,27 +267,27 @@ export class ChangesMessageRouter {
                             break;
                         case CommitMode.CommitPush:
                             await currentRuntimeWorktree().commit(message, {});
-                            await pushWithRecovery(this.requireCurrentRuntimeRepository(), currentRuntimeWorktree());
+                            await pushWithRecovery(this.requireCurrentRuntimeRepository(context), currentRuntimeWorktree());
                             break;
                         case CommitMode.CommitSync: {
                             const options = await pickPullOptions('Commit and Sync: pull strategy');
                             if (!options) {
-                                this.postMessage({ type: 'changes/commitResult', status: CommitResultStatus.Cancelled });
+                                postMessage({ type: 'changes/commitResult', status: CommitResultStatus.Cancelled });
                                 return;
                             }
                             await currentRuntimeWorktree().commit(message, {});
                             await currentRuntimeWorktree().pull(options);
-                            await pushWithRecovery(this.requireCurrentRuntimeRepository(), currentRuntimeWorktree());
+                            await pushWithRecovery(this.requireCurrentRuntimeRepository(context), currentRuntimeWorktree());
                             break;
                         }
                         default:
                             await currentRuntimeWorktree().commit(message, {});
                             break;
                     }
-                    this.postMessage({ type: 'changes/commitResult', status: CommitResultStatus.Success });
+                    postMessage({ type: 'changes/commitResult', status: CommitResultStatus.Success });
                     await vscode.window.showInformationMessage('Committed successfully.');
                 } catch (error) {
-                    this.postMessage({
+                    postMessage({
                         type: 'changes/commitResult',
                         status: CommitResultStatus.Failed,
                         ...createErrorPayload(error, {
@@ -299,18 +307,18 @@ export class ChangesMessageRouter {
                 this.commitMessageGenerationAbortController = controller;
                 try {
                     const result = await this.generateCommitMessage.execute(
-                        this.requireCurrentRuntimeRepository(),
-                        this.requireCurrentRuntimeWorktree(),
+                        this.requireCurrentRuntimeRepository(context),
+                        this.requireCurrentRuntimeWorktree(context),
                         controller.signal,
                     );
-                    this.postMessage({
+                    postMessage({
                         type: 'changes/generatedCommitMessage',
                         requestId: msg.requestId,
                         message: result.message,
                     });
                 } catch (error) {
                     if (isAbortError(error)) { break; }
-                    this.postChangesError(error, {
+                    postError(error, {
                         requestId: msg.requestId,
                         operation: msg.type,
                         code: 'languageModelFailed',
@@ -324,17 +332,17 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/generateSubmoduleCommitMessage': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
                 this.submoduleCommitMessageGenerationAbortControllers.get(submodulePath)?.abort();
                 const controller = new AbortController();
                 this.submoduleCommitMessageGenerationAbortControllers.set(submodulePath, controller);
                 try {
                     const result = await this.generateCommitMessage.execute(
-                        this.requireRuntimeSubmoduleRepository(submodulePath),
-                        this.requireRuntimeSubmoduleWorktree(submodulePath),
+                        this.requireRuntimeSubmoduleRepository(submodulePath, context),
+                        this.requireRuntimeSubmoduleWorktree(submodulePath, context),
                         controller.signal,
                     );
-                    this.postMessage({
+                    postMessage({
                         type: 'changes/submoduleGeneratedCommitMessage',
                         requestId: msg.requestId,
                         path: submodulePath,
@@ -342,7 +350,7 @@ export class ChangesMessageRouter {
                     });
                 } catch (error) {
                     if (isAbortError(error)) { break; }
-                    this.postChangesError(error, {
+                    postError(error, {
                         requestId: msg.requestId,
                         operation: msg.type,
                         code: 'languageModelFailed',
@@ -356,10 +364,10 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/submoduleCommit': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
                 const message = msg.message.trim();
                 if (!message) {
-                    this.postMessage({
+                    postMessage({
                         type: 'changes/submoduleCommitResult',
                         path: submodulePath,
                         status: CommitResultStatus.Failed,
@@ -371,8 +379,8 @@ export class ChangesMessageRouter {
                     });
                     return;
                 }
-                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath);
-                this.postMessage({ type: 'changes/submoduleCommitResult', path: submodulePath, status: CommitResultStatus.Running });
+                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath, context);
+                postMessage({ type: 'changes/submoduleCommitResult', path: submodulePath, status: CommitResultStatus.Running });
                 try {
                     switch (msg.mode) {
                         case CommitMode.Amend:
@@ -380,27 +388,27 @@ export class ChangesMessageRouter {
                             break;
                         case CommitMode.CommitPush:
                             await runtimeSubmoduleWorktree.commit(message, {});
-                            await pushWithRecovery(this.requireRuntimeSubmoduleRepository(submodulePath), runtimeSubmoduleWorktree);
+                            await pushWithRecovery(this.requireRuntimeSubmoduleRepository(submodulePath, context), runtimeSubmoduleWorktree);
                             break;
                         case CommitMode.CommitSync: {
                             const options = await pickPullOptions('Commit and Sync: pull strategy');
                             if (!options) {
-                                this.postMessage({ type: 'changes/submoduleCommitResult', path: submodulePath, status: CommitResultStatus.Cancelled });
+                                postMessage({ type: 'changes/submoduleCommitResult', path: submodulePath, status: CommitResultStatus.Cancelled });
                                 return;
                             }
                             await runtimeSubmoduleWorktree.commit(message, {});
                             await runtimeSubmoduleWorktree.pull(options);
-                            await pushWithRecovery(this.requireRuntimeSubmoduleRepository(submodulePath), runtimeSubmoduleWorktree);
+                            await pushWithRecovery(this.requireRuntimeSubmoduleRepository(submodulePath, context), runtimeSubmoduleWorktree);
                             break;
                         }
                         default:
                             await runtimeSubmoduleWorktree.commit(message, {});
                             break;
                     }
-                    this.postMessage({ type: 'changes/submoduleCommitResult', path: submodulePath, status: CommitResultStatus.Success });
+                    postMessage({ type: 'changes/submoduleCommitResult', path: submodulePath, status: CommitResultStatus.Success });
                     await vscode.window.showInformationMessage(`Committed ${submodulePath} successfully.`);
                 } catch (error) {
-                    this.postMessage({
+                    postMessage({
                         type: 'changes/submoduleCommitResult',
                         path: submodulePath,
                         status: CommitResultStatus.Failed,
@@ -416,13 +424,14 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/submoduleToolbarCommand': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
                 await this.handleToolbarCommandForRepo(
                     msg.command,
                     {
-                        repository: this.runtimeSubmoduleRepository(submodulePath),
-                        worktree: this.runtimeSubmoduleWorktree(submodulePath),
+                        repository: this.runtimeSubmoduleRepository(submodulePath, context),
+                        worktree: this.runtimeSubmoduleWorktree(submodulePath, context),
                     },
+                    context,
                 );
                 break;
             }
@@ -434,7 +443,7 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/openSubmodule': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.filePath);
+                const submodulePath = await knownSubmodulePath(msg.filePath);
                 const uri = vscode.Uri.file(path.join(repoRoot(), submodulePath));
                 const choice = await vscode.window.showQuickPick(
                     ['Open in New Window', 'Open in Current Window'],
@@ -446,84 +455,84 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/openMergeEditor': {
-                await openRuntimeThreeWayMergeEditor(this.requireCurrentRuntimeWorktree(), msg.filePath);
+                await openRuntimeThreeWayMergeEditor(this.requireCurrentRuntimeWorktree(context), msg.filePath);
                 break;
             }
 
             case 'changes/openFirstMergeEditor': {
-                await this.openFirstMergeEditor(this.requireCurrentRuntimeWorktree());
+                await this.openFirstMergeEditor(this.requireCurrentRuntimeWorktree(context));
                 break;
             }
 
             case 'changes/openAllMergeEditors': {
-                await this.openAllMergeEditors(this.requireCurrentRuntimeWorktree());
+                await this.openAllMergeEditors(this.requireCurrentRuntimeWorktree(context));
                 break;
             }
 
             case 'changes/openDiff': {
                 if (msg.isSubmodule) {
-                    await openSubmoduleGitlinkDiff(this.requireCurrentRuntimeWorktree(), msg);
+                    await openSubmoduleGitlinkDiff(this.requireCurrentRuntimeWorktree(context), msg);
                 } else {
                     await openStatusDiff(repoRoot(), msg, {
-                        repository: this.currentRuntimeRepository(),
-                        worktree: this.currentRuntimeWorktree(),
+                        repository: this.currentRuntimeRepository(context),
+                        worktree: this.currentRuntimeWorktree(context),
                     });
                 }
                 break;
             }
 
             case 'changes/openSubmoduleDiff': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await openStatusDiff(this.requireRuntimeSubmoduleWorktree(submodulePath).path, msg, {
-                    repository: this.runtimeSubmoduleRepository(submodulePath),
-                    worktree: this.runtimeSubmoduleWorktree(submodulePath),
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await openStatusDiff(this.requireRuntimeSubmoduleWorktree(submodulePath, context).path, msg, {
+                    repository: this.runtimeSubmoduleRepository(submodulePath, context),
+                    worktree: this.runtimeSubmoduleWorktree(submodulePath, context),
                 });
                 break;
             }
 
             case 'changes/submoduleOpenFile': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
                 await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path.join(repoRoot(), submodulePath, msg.filePath)));
                 break;
             }
 
             case 'changes/submoduleStageFile': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.requireRuntimeSubmoduleWorktree(submodulePath).stage([msg.filePath]);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.requireRuntimeSubmoduleWorktree(submodulePath, context).stage([msg.filePath]);
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
 
             case 'changes/submoduleStageFiles': {
                 if (msg.filePaths.length === 0) { break; }
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.requireRuntimeSubmoduleWorktree(submodulePath).stage(msg.filePaths);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.requireRuntimeSubmoduleWorktree(submodulePath, context).stage(msg.filePaths);
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
 
             case 'changes/submoduleUnstageFile': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.requireRuntimeSubmoduleWorktree(submodulePath).unstage([msg.filePath]);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.requireRuntimeSubmoduleWorktree(submodulePath, context).unstage([msg.filePath]);
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
 
             case 'changes/submoduleUnstageFiles': {
                 if (msg.filePaths.length === 0) { break; }
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.requireRuntimeSubmoduleWorktree(submodulePath).unstage(msg.filePaths);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.requireRuntimeSubmoduleWorktree(submodulePath, context).unstage(msg.filePaths);
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
 
             case 'changes/submoduleDiscardFile': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
                 const choice = await showModalWarningMessage(
                     `Discard unstaged changes in "${submodulePath}/${msg.filePath}"? This cannot be undone.`, 'Discard',
                 );
                 if (choice === 'Discard') {
-                    await discardRuntimeFile(this.requireRuntimeSubmoduleWorktree(submodulePath), msg.filePath);
+                    await discardRuntimeFile(this.requireRuntimeSubmoduleWorktree(submodulePath, context), msg.filePath);
                     await this.refreshAfterRepositoryUpdate();
                 }
                 break;
@@ -531,14 +540,14 @@ export class ChangesMessageRouter {
 
             case 'changes/submoduleDiscardFiles': {
                 if (msg.filePaths.length === 0) { break; }
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
                 const count = msg.filePaths.length;
                 const choice = await showModalWarningMessage(
                     `Discard unstaged changes in ${count} file${count === 1 ? '' : 's'} inside "${submodulePath}"? This cannot be undone.`,
                     'Discard',
                 );
                 if (choice === 'Discard') {
-                    const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath);
+                    const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath, context);
                     for (const filePath of msg.filePaths) {
                         await discardRuntimeFile(runtimeSubmoduleWorktree, filePath);
                     }
@@ -548,40 +557,40 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/submoduleOpenMergeEditor': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await openRuntimeThreeWayMergeEditor(this.requireRuntimeSubmoduleWorktree(submodulePath), msg.filePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await openRuntimeThreeWayMergeEditor(this.requireRuntimeSubmoduleWorktree(submodulePath, context), msg.filePath);
                 break;
             }
 
             case 'changes/submoduleOpenFirstMergeEditor': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.openFirstMergeEditor(this.requireRuntimeSubmoduleWorktree(submodulePath));
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.openFirstMergeEditor(this.requireRuntimeSubmoduleWorktree(submodulePath, context));
                 break;
             }
 
             case 'changes/submoduleOpenAllMergeEditors': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.openAllMergeEditors(this.requireRuntimeSubmoduleWorktree(submodulePath));
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.openAllMergeEditors(this.requireRuntimeSubmoduleWorktree(submodulePath, context));
                 break;
             }
 
             case 'changes/submoduleMarkResolved': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.requireRuntimeSubmoduleWorktree(submodulePath).markResolved([msg.filePath]);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.requireRuntimeSubmoduleWorktree(submodulePath, context).markResolved([msg.filePath]);
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
 
             case 'changes/submoduleAcceptOurs': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.requireRuntimeSubmoduleWorktree(submodulePath).acceptOurs([msg.filePath]);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.requireRuntimeSubmoduleWorktree(submodulePath, context).acceptOurs([msg.filePath]);
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
 
             case 'changes/submoduleAcceptTheirs': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.requireRuntimeSubmoduleWorktree(submodulePath).acceptTheirs([msg.filePath]);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.requireRuntimeSubmoduleWorktree(submodulePath, context).acceptTheirs([msg.filePath]);
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
@@ -628,7 +637,7 @@ export class ChangesMessageRouter {
 
             case 'changes/getStashFiles': {
                 const files = await currentRuntimeWorktree().getStashFiles(stashRef(msg.index));
-                this.postMessage({
+                postMessage({
                     type: 'changes/stashFiles',
                     requestId: msg.requestId,
                     index: msg.index,
@@ -638,7 +647,7 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/openStashDiff': {
-                await openStashDiff(msg, { repository: this.currentRuntimeRepository() });
+                await openStashDiff(msg, { repository: this.currentRuntimeRepository(context) });
                 break;
             }
 
@@ -649,8 +658,8 @@ export class ChangesMessageRouter {
             case 'changes/submoduleStashDrop':
             case 'changes/getSubmoduleStashFiles':
             case 'changes/openSubmoduleStashDiff': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                const runtimeSubmoduleWorktree = () => this.requireRuntimeSubmoduleWorktree(submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                const runtimeSubmoduleWorktree = () => this.requireRuntimeSubmoduleWorktree(submodulePath, context);
                 switch (msg.type) {
                     case 'changes/submoduleStash': {
                         const options = await pickStashOptions();
@@ -684,7 +693,7 @@ export class ChangesMessageRouter {
                     }
                     case 'changes/getSubmoduleStashFiles': {
                         const files = await runtimeSubmoduleWorktree().getStashFiles(stashRef(msg.index));
-                        this.postMessage({
+                        postMessage({
                             type: 'changes/submoduleStashFiles',
                             requestId: msg.requestId,
                             path: submodulePath,
@@ -696,7 +705,7 @@ export class ChangesMessageRouter {
                     case 'changes/openSubmoduleStashDiff':
                         await openStashDiff(
                             msg,
-                            { repository: this.runtimeSubmoduleRepository(submodulePath) },
+                            { repository: this.runtimeSubmoduleRepository(submodulePath, context) },
                         );
                         break;
                 }
@@ -704,8 +713,8 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/submoduleUpdate': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.path);
-                await this.requireCurrentRuntimeRepository().updateSubmodule(submodulePath, { init: true, recursive: true });
+                const submodulePath = await knownSubmodulePath(msg.path);
+                await this.requireCurrentRuntimeRepository(context).updateSubmodule(submodulePath, { init: true, recursive: true });
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
@@ -716,7 +725,7 @@ export class ChangesMessageRouter {
                     'Update All',
                 );
                 if (choice === 'Update All') {
-                    const runtimeRepository = this.requireCurrentRuntimeRepository();
+                    const runtimeRepository = this.requireCurrentRuntimeRepository(context);
                     for (const submodule of await runtimeRepository.listSubmodules()) {
                         await runtimeRepository.updateSubmodule(submodule.path, { init: true, recursive: true });
                     }
@@ -726,27 +735,27 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/submoduleStageAll': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.requireRuntimeSubmoduleWorktree(submodulePath).stageAll();
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.requireRuntimeSubmoduleWorktree(submodulePath, context).stageAll();
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
 
             case 'changes/submoduleUnstageAll': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                await this.requireRuntimeSubmoduleWorktree(submodulePath).unstageAll();
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                await this.requireRuntimeSubmoduleWorktree(submodulePath, context).unstageAll();
                 await this.refreshAfterRepositoryUpdate();
                 break;
             }
 
             case 'changes/submoduleDiscardAll': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
                 const confirmed = await confirmTypedPhrase(
                     `Discard all changes inside "${submodulePath}"? This cannot be undone.`,
                     'DISCARD ALL',
                 );
                 if (confirmed) {
-                    const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath);
+                    const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath, context);
                     const status = await runtimeSubmoduleWorktree.getStatus();
                     const stagedPaths = status.staged.map((entry) => entry.filePath);
                     if (stagedPaths.length > 0) { await runtimeSubmoduleWorktree.unstage(stagedPaths); }
@@ -759,12 +768,12 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/submoduleAcceptAllTheirs': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
                 const choice = await showModalWarningMessage(
                     `Accept incoming changes for all conflicts inside "${submodulePath}"?`, 'Accept All Theirs',
                 );
                 if (choice !== 'Accept All Theirs') { break; }
-                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath);
+                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath, context);
                 const status = await runtimeSubmoduleWorktree.getStatus();
                 const conflictPaths = status.conflicts.map((entry) => entry.filePath);
                 await runtimeSubmoduleWorktree.acceptTheirs(conflictPaths);
@@ -773,13 +782,13 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/getSubmoduleStatus': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.path);
-                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.path);
+                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath, context);
                 const [status, stashPage] = await Promise.all([
                     runtimeSubmoduleWorktree.getStatus(),
                     runtimeSubmoduleWorktree.listStashes({ limit: Number.MAX_SAFE_INTEGER }),
                 ]);
-                this.postMessage({
+                postMessage({
                     type: 'changes/submoduleStatusData',
                     requestId: msg.requestId,
                     path: msg.path,
@@ -792,7 +801,7 @@ export class ChangesMessageRouter {
                         stashes: stashPage.items,
                     },
                 });
-                await this.postSubmoduleSquashMergeMessagePresetIfNeeded(msg.path, runtimeSubmoduleWorktree);
+                await this.postSubmoduleSquashMergeMessagePresetIfNeeded(msg.path, runtimeSubmoduleWorktree, context);
                 break;
             }
 
@@ -816,8 +825,8 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/submoduleContinueOp': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath, context);
                 if (msg.conflictState === ConflictState.Merge) {
                     await runtimeSubmoduleWorktree.continueMerge();
                 } else {
@@ -828,8 +837,8 @@ export class ChangesMessageRouter {
             }
 
             case 'changes/submoduleAbortOp': {
-                const submodulePath = await this.requireKnownSubmodulePath(msg.submodulePath);
-                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath);
+                const submodulePath = await knownSubmodulePath(msg.submodulePath);
+                const runtimeSubmoduleWorktree = this.requireRuntimeSubmoduleWorktree(submodulePath, context);
                 if (msg.conflictState === ConflictState.Merge) {
                     await runtimeSubmoduleWorktree.abortMerge();
                 } else {
@@ -844,8 +853,8 @@ export class ChangesMessageRouter {
         }
     }
 
-    private async stageAllVisibleChanges(worktree: Worktree): Promise<void> {
-        const repositoryPaths = this.currentNestedRepositoryPaths();
+    private async stageAllVisibleChanges(worktree: Worktree, context = this.repositories.currentContext): Promise<void> {
+        const repositoryPaths = this.currentNestedRepositoryPaths(context);
         if (repositoryPaths.size === 0) {
             await worktree.stageAll();
             return;
@@ -855,87 +864,88 @@ export class ChangesMessageRouter {
         if (filePaths.length > 0) { await worktree.stage(filePaths); }
     }
 
-    private visibleStatus(status: GitStatus): GitStatus {
-        return excludeNestedRepositoryChanges(status, this.currentNestedRepositoryPaths());
+    private visibleStatus(status: GitStatus, context = this.repositories.currentContext): GitStatus {
+        return excludeNestedRepositoryChanges(status, this.currentNestedRepositoryPaths(context));
     }
 
-    private currentNestedRepositoryPaths(): ReadonlySet<string> {
-        const context = this.repositories.currentContext;
+    private currentNestedRepositoryPaths(context = this.repositories.currentContext): ReadonlySet<string> {
         return context ? nestedRepositoryPaths(context, this.repositories.contexts) : new Set();
     }
 
-    private currentRuntimeWorktree(): Worktree | undefined {
+    private currentRuntimeWorktree(context = this.repositories.currentContext): Worktree | undefined {
         try {
-            return requireRuntimeLocator(this.runtimeRepositories, this.repositories.currentContext).worktree();
+            return requireRuntimeLocator(this.runtimeRepositories, context).worktree();
         } catch {
             return undefined;
         }
     }
 
-    private requireCurrentRuntimeWorktree(): Worktree {
-        return requireRuntimeLocator(this.runtimeRepositories, this.repositories.currentContext).worktree();
+    private requireCurrentRuntimeWorktree(context = this.repositories.currentContext): Worktree {
+        return requireRuntimeLocator(this.runtimeRepositories, context).worktree();
     }
 
-    private currentRuntimeRepository(): RuntimeGitRepository | undefined {
+    private currentRuntimeRepository(context = this.repositories.currentContext): RuntimeGitRepository | undefined {
         try {
-            return requireRuntimeLocator(this.runtimeRepositories, this.repositories.currentContext).repository();
+            return requireRuntimeLocator(this.runtimeRepositories, context).repository();
         } catch {
             return undefined;
         }
     }
 
-    private requireCurrentRuntimeRepository(): RuntimeGitRepository {
-        return requireRuntimeLocator(this.runtimeRepositories, this.repositories.currentContext).repository();
+    private requireCurrentRuntimeRepository(context = this.repositories.currentContext): RuntimeGitRepository {
+        return requireRuntimeLocator(this.runtimeRepositories, context).repository();
     }
 
-    private requireCurrentRepoRoot(): string {
-        const context = this.repositories.currentContext;
+    private requireCurrentRepoRoot(context = this.repositories.currentContext): string {
         if (!context) { throw new Error('Runtime repository context is required for this operation.'); }
         return context.cwd;
     }
 
-    private runtimeSubmoduleWorktree(submodulePath: string): Worktree | undefined {
+    private runtimeSubmoduleWorktree(submodulePath: string, context = this.repositories.currentContext): Worktree | undefined {
         try {
-            return requireRuntimeLocator(this.runtimeRepositories, this.repositories.currentContext).submoduleWorktree(submodulePath);
+            return requireRuntimeLocator(this.runtimeRepositories, context).submoduleWorktree(submodulePath);
         } catch {
             return undefined;
         }
     }
 
-    private requireRuntimeSubmoduleWorktree(submodulePath: string): Worktree {
-        const worktree = this.runtimeSubmoduleWorktree(submodulePath);
+    private requireRuntimeSubmoduleWorktree(submodulePath: string, context = this.repositories.currentContext): Worktree {
+        const worktree = this.runtimeSubmoduleWorktree(submodulePath, context);
         if (!worktree) {
             throw new Error(`Runtime Worktree is required for submodule "${submodulePath}".`);
         }
         return worktree;
     }
 
-    private runtimeSubmoduleRepository(submodulePath: string): RuntimeGitRepository | undefined {
+    private runtimeSubmoduleRepository(submodulePath: string, context = this.repositories.currentContext): RuntimeGitRepository | undefined {
         try {
-            return requireRuntimeLocator(this.runtimeRepositories, this.repositories.currentContext).submoduleRepository(submodulePath);
+            return requireRuntimeLocator(this.runtimeRepositories, context).submoduleRepository(submodulePath);
         } catch {
             return undefined;
         }
     }
 
-    private requireRuntimeSubmoduleRepository(submodulePath: string): RuntimeGitRepository {
-        const repository = this.runtimeSubmoduleRepository(submodulePath);
+    private requireRuntimeSubmoduleRepository(submodulePath: string, context = this.repositories.currentContext): RuntimeGitRepository {
+        const repository = this.runtimeSubmoduleRepository(submodulePath, context);
         if (!repository) {
             throw new Error(`Runtime GitRepository is required for submodule "${submodulePath}".`);
         }
         return repository;
     }
 
-    async handleToolbarCommand(command: ChangesToolbarCommand): Promise<void> {
+    async handleToolbarCommand(command: ChangesToolbarCommand, context = this.repositories.currentContext): Promise<void> {
         if (await this.handleGlobalToolbarCommand(command)) { return; }
-        await this.handleToolbarCommandForRepo(command);
+        if (!context) { throw new Error('Runtime repository context is required for this operation.'); }
+        await this.handleToolbarCommandForRepo(command, undefined, context);
     }
 
-    async handleToolbarCommandForRepo(command: ChangesToolbarCommand, runtimeTargets?: ToolbarRuntimeTargets): Promise<void> {
+    async handleToolbarCommandForRepo(command: ChangesToolbarCommand, runtimeTargets?: ToolbarRuntimeTargets, context = this.repositories.currentContext): Promise<void> {
         if (await this.handleGlobalToolbarCommand(command)) { return; }
+        const trackOperation = (name: ChangesToolbarCommand, operation: () => Promise<OperationStatus | undefined>) => this.runTrackedToolbarOperation(name, operation, context);
         const canUseCurrentRuntime = runtimeTargets === undefined;
-        const runtimeRepository = runtimeTargets?.repository ?? (canUseCurrentRuntime ? this.currentRuntimeRepository() : undefined);
-        const runtimeWorktree = runtimeTargets?.worktree ?? (canUseCurrentRuntime ? this.currentRuntimeWorktree() : undefined);
+        if (canUseCurrentRuntime && !context) { throw new Error('Runtime repository context is required for this operation.'); }
+        const runtimeRepository = runtimeTargets?.repository ?? (canUseCurrentRuntime ? this.currentRuntimeRepository(context) : undefined);
+        const runtimeWorktree = runtimeTargets?.worktree ?? (canUseCurrentRuntime ? this.currentRuntimeWorktree(context) : undefined);
         const requireRuntimeRepository = () => {
             if (!runtimeRepository) { throw new Error('Runtime GitRepository is required for this git operation.'); }
             return runtimeRepository;
@@ -949,7 +959,7 @@ export class ChangesMessageRouter {
             case 'sync': {
                 const options = await pickPullOptions(command === 'sync' ? 'Sync: pull strategy' : 'Pull strategy');
                 if (!options) { return; }
-                await this.runTrackedToolbarOperation(command, () =>
+                await trackOperation(command, () =>
                     this.runRepositoryMutationWithConflictNotice(requireRuntimeWorktree(), async () => {
                         await requireRuntimeWorktree().pull(options);
                         if (command === 'sync') { return pushWithRecovery(requireRuntimeRepository(), requireRuntimeWorktree()); }
@@ -957,12 +967,12 @@ export class ChangesMessageRouter {
                 return;
             }
             case 'push':
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     return this.completePush(await pushWithRecovery(requireRuntimeRepository(), requireRuntimeWorktree()));
                 });
                 return;
             case 'fetch':
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     const remote = await pickRemote('Fetch remote', requireRuntimeRepository());
                     if (!remote) { return undefined; }
                     await requireRuntimeRepository().fetch(remote, {});
@@ -971,14 +981,14 @@ export class ChangesMessageRouter {
                 });
                 return;
             case 'fetchAll':
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     await requireRuntimeRepository().fetchAll({});
                     await this.refreshAfterRepositoryUpdate();
                     return undefined;
                 });
                 return;
             case 'pullRebase':
-                await this.runTrackedToolbarOperation(command, () =>
+                await trackOperation(command, () =>
                     this.runRepositoryMutationWithConflictNotice(requireRuntimeWorktree(), () => requireRuntimeWorktree().pull({ strategy: PullStrategy.Rebase }), 'Pull with rebase stopped with conflicts.'));
                 return;
             case 'pullFrom': {
@@ -987,21 +997,21 @@ export class ChangesMessageRouter {
                 const parsed = requireRemoteBranchName(ref);
                 const options = await pickPullOptions(`Pull from "${ref}"`);
                 if (!options) { return; }
-                await this.runTrackedToolbarOperation(command, () =>
+                await trackOperation(command, () =>
                     this.runRepositoryMutationWithConflictNotice(requireRuntimeWorktree(), () =>
                         requireRuntimeWorktree().pull({ ...options, remote: parsed.remote, branch: parsed.branchName }),
                     'Pull from remote stopped with conflicts.'));
                 return;
             }
             case 'pushForce':
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     await requireRuntimeWorktree().push(undefined, { forceWithLease: true });
                     await this.refreshAfterRepositoryUpdate();
                     return undefined;
                 });
                 return;
             case 'pushTo':
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     const branch = await currentLocalBranchName(requireRuntimeRepository());
                     if (!branch || branch === 'HEAD') { throw new Error('No local branch is checked out.'); }
                     const remote = await pickRemote('Push branch to remote', requireRuntimeRepository());
@@ -1012,7 +1022,7 @@ export class ChangesMessageRouter {
                 });
                 return;
             case 'pushToForce':
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     const branch = await currentLocalBranchName(requireRuntimeRepository());
                     if (!branch || branch === 'HEAD') { throw new Error('No local branch is checked out.'); }
                     const remote = await pickRemote('Force push branch to remote', requireRuntimeRepository());
@@ -1023,7 +1033,7 @@ export class ChangesMessageRouter {
                 });
                 return;
             case 'fetchPrune':
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     const remote = await pickRemote('Fetch and prune remote', requireRuntimeRepository());
                     if (!remote) { return undefined; }
                     await requireRuntimeRepository().pruneRemote(remote);
@@ -1061,7 +1071,7 @@ export class ChangesMessageRouter {
                 const options = await pickMergeOptions(branch, this.extensionUri, signal => this.generateSquashMessage.execute(requireRuntimeRepository(), requireRuntimeWorktree(), branch, signal));
                 if (!options) { return; }
                 const worktree = requireRuntimeWorktree();
-                await this.runTrackedToolbarOperation(command, () =>
+                await trackOperation(command, () =>
                     this.runRepositoryMutationWithConflictNotice(worktree, () => mergeWithProgress(worktree, branch, options), 'Merge stopped with conflicts.'));
                 return;
             }
@@ -1070,7 +1080,7 @@ export class ChangesMessageRouter {
                 if (!branch) { return; }
                 const options = await pickRebaseOptions(branch);
                 if (!options) { return; }
-                await this.runTrackedToolbarOperation(command, () =>
+                await trackOperation(command, () =>
                     this.runRepositoryMutationWithConflictNotice(requireRuntimeWorktree(), () => requireRuntimeWorktree().rebase(branch, undefined, options), 'Rebase stopped with conflicts.'));
                 return;
             }
@@ -1110,7 +1120,7 @@ export class ChangesMessageRouter {
                 return;
             }
             case 'deleteRemoteBranch': {
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     const selected = await pickRemoteBranch('Delete remote branch', requireRuntimeRepository());
                     if (!selected) { return undefined; }
                     const parsed = requireRemoteBranchName(selected);
@@ -1123,7 +1133,7 @@ export class ChangesMessageRouter {
                 return;
             }
             case 'publishBranch': {
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     return this.completePush(await pushWithRecovery(requireRuntimeRepository(), requireRuntimeWorktree()));
                 });
                 return;
@@ -1149,7 +1159,7 @@ export class ChangesMessageRouter {
             case 'stash': {
                 const options = await pickStashOptions();
                 if (!options) { return; }
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     await requireRuntimeWorktree().stash(undefined, options);
                     await this.refreshAfterRepositoryUpdate();
                     return undefined;
@@ -1157,38 +1167,38 @@ export class ChangesMessageRouter {
                 return;
             }
             case 'stashIncludeUntracked':
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     await requireRuntimeWorktree().stash(undefined, { includeUntracked: true });
                     await this.refreshAfterRepositoryUpdate();
                     return undefined;
                 });
                 return;
             case 'stashStaged':
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     await requireRuntimeWorktree().stash(undefined, { staged: true });
                     await this.refreshAfterRepositoryUpdate();
                     return undefined;
                 });
                 return;
             case 'applyLatestStash':
-                await this.runTrackedToolbarOperation(command, () =>
+                await trackOperation(command, () =>
                     this.runRepositoryMutationWithConflictNotice(requireRuntimeWorktree(), () => requireRuntimeWorktree().applyStash(stashRef(0), {}), 'Apply stash stopped with conflicts.'));
                 return;
             case 'applyStash': {
                 const index = await pickStash('Apply stash', requireRuntimeWorktree());
                 if (index === undefined) { return; }
-                await this.runTrackedToolbarOperation(command, () =>
+                await trackOperation(command, () =>
                     this.runRepositoryMutationWithConflictNotice(requireRuntimeWorktree(), () => requireRuntimeWorktree().applyStash(stashRef(index), {}), 'Apply stash stopped with conflicts.'));
                 return;
             }
             case 'popLatestStash':
-                await this.runTrackedToolbarOperation(command, () =>
+                await trackOperation(command, () =>
                     this.runRepositoryMutationWithConflictNotice(requireRuntimeWorktree(), () => popRuntimeStashWithLocalChangesHint(requireRuntimeWorktree(), stashRef(0)), 'Pop stash stopped with conflicts.'));
                 return;
             case 'popStash': {
                 const index = await pickStash('Pop stash', requireRuntimeWorktree());
                 if (index === undefined) { return; }
-                await this.runTrackedToolbarOperation(command, () =>
+                await trackOperation(command, () =>
                     this.runRepositoryMutationWithConflictNotice(requireRuntimeWorktree(), () => popRuntimeStashWithLocalChangesHint(requireRuntimeWorktree(), stashRef(index)), 'Pop stash stopped with conflicts.'));
                 return;
             }
@@ -1237,7 +1247,7 @@ export class ChangesMessageRouter {
             case 'deleteRemoteTag': {
                 const tag = await pickTag('Delete remote tag', requireRuntimeRepository());
                 if (!tag) { return; }
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     const changed = await deleteTag(requireRuntimeRepository(), requireRuntimeWorktree(), tag, TagDeletionScope.Remote);
                     if (!changed) { return OperationStatus.Cancelled; }
                     await this.refreshAfterRepositoryUpdate();
@@ -1246,7 +1256,7 @@ export class ChangesMessageRouter {
                 return;
             }
             case 'pushTags': {
-                await this.runTrackedToolbarOperation(command, async () => {
+                await trackOperation(command, async () => {
                     const remote = await pickRemote('Push tags to remote', requireRuntimeRepository());
                     if (!remote) { return undefined; }
                     await requireRuntimeWorktree().pushTags(remote, {});
@@ -1288,33 +1298,35 @@ export class ChangesMessageRouter {
     private async runTrackedToolbarOperation(
         command: ChangesToolbarCommand,
         operation: () => Promise<OperationStatus | undefined>,
+        context = this.repositories.currentContext,
     ): Promise<void> {
         const operationId = this.nextOperationId();
         this.postChangesOperation({
             operationId,
             status: OperationStatus.Running,
             command,
-        });
+        }, context);
         try {
             const status = await operation();
             this.postChangesOperation({
                 operationId,
                 status: status ?? OperationStatus.Success,
                 command,
-            });
+            }, context);
         } catch (error) {
             this.postChangesOperation({
                 operationId,
                 status: isAbortError(error) ? OperationStatus.Cancelled : OperationStatus.Failed,
                 command,
-            });
+            }, context);
             if (isAbortError(error)) { return; }
             throw error;
         }
     }
 
-    private async postSubmoduleSquashMergeMessagePresetIfNeeded(path: string, worktree: Worktree): Promise<void> {
+    private async postSubmoduleSquashMergeMessagePresetIfNeeded(path: string, worktree: Worktree, context = this.repositories.currentContext): Promise<void> {
         const message = await worktree.getSquashMergeMessage();
+        if (context?.id !== this.repositories.currentContext?.id) { return; }
         if (!message) {
             this.submoduleSquashMessagePresetByWorktreeId.delete(worktree.worktreeId);
             return;
@@ -1397,24 +1409,32 @@ export class ChangesMessageRouter {
     private postChangesError(
         error: unknown,
         options: { readonly requestId?: RequestId; readonly operation: string; readonly code: ErrorCode },
+        context: RepoContext | null | undefined = this.repositories.currentContext,
     ): void {
-        this.postMessage({
+        const payload = createErrorPayload(error, {
+            code: options.code,
+            operation: options.operation,
+            recoverable: true,
+        });
+        appendErrorToOutput(payload.error, 'changes');
+        this.postForContext({
             type: 'changes/error',
             requestId: options.requestId,
-            ...createErrorPayload(error, {
-                code: options.code,
-                operation: options.operation,
-                recoverable: true,
-            }),
-        });
+            ...payload,
+        }, context);
     }
 
-    private postChangesOperation(operation: Omit<ChangesOperationStatusPush, 'type'>): void {
-        this.postMessage({
+    private postForContext(message: ChangesExtensionToWebviewMessage, context: RepoContext | null | undefined): void {
+        if (context?.id !== this.repositories.currentContext?.id) { return; }
+        this.postMessage(message);
+    }
+
+    private postChangesOperation(operation: Omit<ChangesOperationStatusPush, 'type'>, context = this.repositories.currentContext): void {
+        this.postForContext({
             type: 'changes/operationStatus',
             ...operation,
             actions: operation.actions ?? operationActionsForStatus(operation.status),
-        });
+        }, context);
     }
 
     private nextOperationId(): string {
@@ -1422,15 +1442,15 @@ export class ChangesMessageRouter {
         return `changes-op-${this.operationSequence}`;
     }
 
-    private async requireKnownSubmodulePath(requestedPath: string): Promise<string> {
-        if (this.knownSubmodulePaths) {
-            if (!this.knownSubmodulePaths.has(requestedPath)) {
+    private async requireKnownSubmodulePath(requestedPath: string, context = this.repositories.currentContext, knownSubmodulePaths = this.knownSubmodulePaths): Promise<string> {
+        if (knownSubmodulePaths) {
+            if (!knownSubmodulePaths.has(requestedPath)) {
                 throw new Error(`Unknown submodule path: ${requestedPath}`);
             }
             return requestedPath;
         }
-        const submodulePaths = new Set((await this.requireCurrentRuntimeRepository().listSubmodules()).map((submodule) => submodule.path));
-        this.knownSubmodulePaths = submodulePaths;
+        const submodulePaths = new Set((await this.requireCurrentRuntimeRepository(context).listSubmodules()).map((submodule) => submodule.path));
+        if (context?.id === this.repositories.currentContext?.id) { this.knownSubmodulePaths = submodulePaths; }
         if (!submodulePaths.has(requestedPath)) {
             throw new Error(`Unknown submodule path: ${requestedPath}`);
         }

@@ -82,6 +82,8 @@ export class GraphMessageRouter {
     private readonly pending = new Map<string, AbortController>();
     private readonly graphDataPoster: DistinctMessagePoster<GraphExtensionToWebviewMessage, GraphData>;
     private lastGraphDataRequest: LastGraphDataRequest | undefined;
+
+    private queuedGraphRefreshKey: string | undefined;
     private operationSequence = 0;
 
     constructor(
@@ -102,6 +104,7 @@ export class GraphMessageRouter {
     dispose(): void {
         for (const ctrl of this.pending.values()) { ctrl.abort(); }
         this.pending.clear();
+        this.queuedGraphRefreshKey = undefined;
     }
 
     async handle(msg: GraphWebviewToExtensionMessage): Promise<void> {
@@ -210,16 +213,17 @@ export class GraphMessageRouter {
                 this.pending.get(key)?.abort();
                 const ctrl = new AbortController();
                 this.pending.set(key, ctrl);
+                this.lastGraphDataRequest = graphDataRequestSnapshot(msg);
                 try {
                     if (await this.invalidateMissingBranchFilter(msg.filters, msg.repository, ctrl.signal)) { return; }
                     const data = await this.buildGraphData(msg.filters, msg.page.offset, msg.page.limit, ctrl.signal, msg.repository, false);
-                    this.lastGraphDataRequest = graphDataRequestSnapshot(msg);
+                    ctrl.signal.throwIfAborted();
                     this.graphDataPoster.remember(key, data);
                     const response: GraphDataResponse = { type: 'graph/dataResponse', requestId: msg.requestId, data };
                     this.postMessage(response);
                     this.requestGraphSubmoduleHydration(repoId, msg.repository, data);
                 } finally {
-                    if (this.pending.get(key) === ctrl) { this.pending.delete(key); }
+                    await this.finishGraphDataRead(key, ctrl);
                 }
                 break;
             }
@@ -233,6 +237,7 @@ export class GraphMessageRouter {
                 try {
                     if (await this.invalidateMissingBranchFilter(msg.filters, msg.repository, ctrl.signal)) { return; }
                     const data = await this.buildGraphData(msg.filters, msg.page.offset, msg.page.limit, ctrl.signal, msg.repository, false);
+                    ctrl.signal.throwIfAborted();
                     const response: GraphDataResponse = { type: 'graph/dataResponse', requestId: msg.requestId, data };
                     this.postMessage(response);
                 } finally {
@@ -412,7 +417,10 @@ export class GraphMessageRouter {
 
         const repoId = this.repoIdForRequest(this.lastGraphDataRequest.repoId);
         const key = graphRequestKey(repoId, this.lastGraphDataRequest.repository, 'replace');
-        if (this.pending.has(key)) { return; }
+        if (this.pending.has(key)) {
+            this.queuedGraphRefreshKey = key;
+            return;
+        }
 
         const ctrl = new AbortController();
         this.pending.set(key, ctrl);
@@ -433,12 +441,22 @@ export class GraphMessageRouter {
                 request.repository,
                 false,
             );
+            ctrl.signal.throwIfAborted();
             this.postGraphDataPushIfChanged(repoId, request.repository, data);
         } catch (error) {
             if (isAbortError(error)) { return; }
             this.postGraphError(error, { operation: 'graph/refresh', code: 'refreshFailed' });
         } finally {
-            if (this.pending.get(key) === ctrl) { this.pending.delete(key); }
+            await this.finishGraphDataRead(key, ctrl);
+        }
+    }
+
+    private async finishGraphDataRead(key: string, controller: AbortController): Promise<void> {
+        if (this.pending.get(key) !== controller) { return; }
+        this.pending.delete(key);
+        if (this.queuedGraphRefreshKey === key) {
+            this.queuedGraphRefreshKey = undefined;
+            await this.refreshGraphData();
         }
     }
 
@@ -447,6 +465,7 @@ export class GraphMessageRouter {
         this.pending.clear();
         this.graphDataPoster.clear();
         this.lastGraphDataRequest = undefined;
+        this.queuedGraphRefreshKey = undefined;
     }
 
     private async buildGraphData(

@@ -63,9 +63,7 @@ function isIndexLockError(error: unknown): boolean {
     const stderr = typeof error === 'object' && error !== null
         && typeof (error as { stderr?: unknown }).stderr === 'string'
         ? (error as { stderr: string }).stderr : '';
-    const combined = `${msg}\n${stderr}`;
-    return combined.includes('index.lock')
-        || (combined.includes('Unable to create') && combined.includes('File exists'));
+    return /unable to create ['"][^\r\n]*[\\/]index\.lock['"]:\s*file exists\b/i.test(stderr || msg);
 }
 
 async function sleep(ms: number, signal?: AbortSignal): Promise<void> {

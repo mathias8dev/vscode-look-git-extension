@@ -114,7 +114,7 @@ describe('ChangesViewProvider', () => {
         repo.commit('feat: commit changes');
         await provider.refresh();
 
-        expect(view.badge).toBeUndefined();
+        expect(view.badge?.value).toBe(0);
         expect(view.messages).toContainEqual(expect.objectContaining({
             type: 'changes/statusData',
             data: expect.objectContaining({ staged: [], unstaged: [], conflicts: [] }),
@@ -134,8 +134,38 @@ describe('ChangesViewProvider', () => {
         const refresh = provider.refresh();
         try {
             await vi.waitFor(() => expect(status).toHaveBeenCalled());
-            expect(view.badge).toBeUndefined();
+            expect(view.badge?.value).toBe(0);
         } finally { finishMetadata?.(); await refresh; }
+    });
+
+    it.each([true, false])('clears the displayed activity count when VS Code retains undefined webview badges, visible: %s', async (visible) => {
+        const { provider, view, worktree } = badgeFixture();
+        view.visible = visible;
+        let extensionHostBadge: vscode.ViewBadge | undefined;
+        let activityBadge: vscode.ViewBadge | undefined;
+        Object.defineProperty(view, 'badge', {
+            get: () => extensionHostBadge,
+            set: (badge: vscode.ViewBadge | undefined) => {
+                if (extensionHostBadge?.value === badge?.value && extensionHostBadge?.tooltip === badge?.tooltip) { return; }
+                extensionHostBadge = badge;
+                // VS Code 1.128.1 WebviewViewPane.updateBadge keeps its activity when the badge becomes undefined.
+                if (badge) { activityBadge = badge; }
+            },
+        });
+        await provider.refresh();
+        vi.clearAllTimers();
+        expect(activityBadge?.value).toBe(2);
+
+        const status = vi.spyOn(worktree, 'getStatus');
+        for (const files of [[], ['src/next.ts'], []]) {
+            status.mockResolvedValue(statusWithUnstagedFile(...files));
+            await provider.refresh();
+            expect(view.messages).toContainEqual(expect.objectContaining({
+                type: 'changes/statusData',
+                data: expect.objectContaining({ unstaged: files.map(filePath => expect.objectContaining({ filePath })) }),
+            }));
+            expect(activityBadge?.value).toBe(files.length);
+        }
     });
 
     it('clears a workbench badge that outlives its extension-host view state', async () => {
@@ -159,7 +189,7 @@ describe('ChangesViewProvider', () => {
         provider.resolveWebviewView(view);
         await provider.refresh();
 
-        expect(workbenchBadge).toBeUndefined();
+        expect(workbenchBadge?.value).toBe(0);
         vi.clearAllTimers();
     });
 
@@ -176,8 +206,8 @@ describe('ChangesViewProvider', () => {
         await provider.notifyRepoChanged(target);
         await provider.refresh();
 
-        expect(navigatingBadge).toBeUndefined();
-        expect(view.badge?.value).toBe(hasRepository ? 1 : undefined);
+        expect(navigatingBadge?.value).toBe(0);
+        expect(view.badge?.value).toBe(hasRepository ? 1 : 0);
     });
 
     it('does not restore an old badge when an aborted read resolves after navigation starts', async () => {
@@ -204,7 +234,7 @@ describe('ChangesViewProvider', () => {
         await refresh;
 
         expect(signal?.aborted).toBe(true);
-        expect(view.badge).toBeUndefined();
+        expect(view.badge?.value).toBe(0);
         expect(badgeUpdates).not.toContainEqual(expect.objectContaining({ value: 3 }));
         expect(view.messages.some((message) => isMessageType(message, 'changes/statusData'))).toBe(false);
     });
@@ -231,11 +261,12 @@ describe('ChangesViewProvider', () => {
         if (announceNavigation) { provider.notifyRepoNavigationStarted(child); }
         await provider.notifyRepoChanged(child);
         const navigatingBadge = view.badge;
+        badgeUpdates.length = 0;
         release.resolve();
         await refresh;
 
         expect(signal?.aborted).toBe(true);
-        expect(navigatingBadge).toBeUndefined();
+        expect(navigatingBadge?.value).toBe(0);
         expect(view.badge).toEqual({ value: 1, tooltip: '1 change' });
         expect(badgeUpdates).not.toContainEqual(expect.objectContaining({ value: 0 }));
         expect(view.messages.some((message) => isMessageType(message, 'changes/error'))).toBe(false);
@@ -290,7 +321,7 @@ describe('ChangesViewProvider', () => {
         await refresh;
 
         expect(childStatus).not.toHaveBeenCalled();
-        expect(view.badge).toBeUndefined();
+        expect(view.badge?.value).toBe(0);
         expect(view.messages.some((message) => isMessageType(message, 'changes/statusData'))).toBe(false);
     });
 
@@ -303,7 +334,7 @@ describe('ChangesViewProvider', () => {
 
         await provider.refresh();
 
-        expect(view.badge).toBeUndefined();
+        expect(view.badge?.value).toBe(0);
         expect(view.messages).toContainEqual(expect.objectContaining({
             type: 'changes/error',
             error: expect.objectContaining({ message: 'Active repository read failed.' }),
@@ -330,7 +361,7 @@ describe('ChangesViewProvider', () => {
         release.resolve();
         await refresh;
 
-        expect(view.badge).toBeUndefined();
+        expect(view.badge?.value).toBe(0);
         expect(view.messages.some((message) => isMessageType(message, 'changes/commitMessagePreset'))).toBe(false);
     });
 
