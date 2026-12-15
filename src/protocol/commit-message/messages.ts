@@ -5,6 +5,7 @@ export interface CommitMessageInitPush {
     readonly title: string;
     readonly message: string;
     readonly canGenerate: boolean;
+    readonly mergeMessage?: string;
 }
 
 export interface CommitMessageGeneratingPush {
@@ -36,6 +37,7 @@ export interface CommitMessageGenerateRequest {
 export interface CommitMessageApplyMessage {
     readonly type: 'commitMessage/apply';
     readonly message: string;
+    readonly mergeMessage?: string;
 }
 
 export interface CommitMessageCancelMessage {

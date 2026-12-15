@@ -173,6 +173,31 @@ describe('openVisualRebasePanel', () => {
         await expect.poll(() => panel?.webview.messages, GIT_OPERATION_POLL).toContainEqual(expect.objectContaining({ type: 'visualRebase/completed' }));
     });
 
+    it('handles successive reword and squash message edits in one visual rebase window', async () => {
+        const fixture = track(createTempGitRepo());
+        fixture.commitFile('base.txt', 'base\n', 'base');
+        fixture.git(['checkout', '-q', '-b', 'feature/messages']);
+        const first = fixture.commitFile('first.txt', 'first\n', 'first original');
+        const second = fixture.commitFile('second.txt', 'second\n', 'second original');
+        const third = fixture.commitFile('third.txt', 'third\n', 'third original');
+        const runtime = await runtimeFor(fixture);
+        await openVisualRebasePanel(runtime.repository, runtime.worktree, vscode.Uri.file('/ext'), storageUri(), {
+            upstream: 'main', onto: 'main', branch: 'feature/messages',
+        });
+        const panel = window.webviewPanels[0];
+        panel?.webview.messageHandler?.({ type: 'visualRebase/ready' });
+        panel?.webview.messageHandler?.({ type: 'visualRebase/start', plan: [
+            { hash: first, action: 'reword', message: 'first edited' },
+            { hash: second, action: 'reword', message: 'second edited' },
+            { hash: third, action: 'squash', message: 'third original' },
+        ] });
+        await expect.poll(() => panel?.webview.messages, GIT_OPERATION_POLL).toContainEqual(expect.objectContaining({ type: 'visualRebase/completed' }));
+        expect(fixture.gitTrim(['log', '--reverse', '--format=%s', 'main..HEAD'])).toBe('first edited\nsecond edited');
+        expect(fixture.gitTrim(['status', '--porcelain'])).toBe('');
+        expect(window.webviewPanels).toHaveLength(1);
+        expect(commands.calls.filter(call => call.command === 'workbench.action.focusWindow')).toHaveLength(1);
+    });
+
     it('runs visual rebase with dirty working-tree changes through git autostash', async () => {
         const fixture = track(createTempGitRepo());
         fixture.write('base.txt', 'base\n');

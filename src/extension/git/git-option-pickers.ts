@@ -7,7 +7,7 @@ import { RebaseMode } from '@extension/git/rebase-mode';
 import { StashMode } from '@extension/git/stash-mode';
 import { pickAction } from '@extension/utils/pick-action';
 import type * as vscode from 'vscode';
-import { promptForCommitMessage } from '@extension/utils/commit-message-editor';
+import { promptForSquashMergeMessages } from '@extension/utils/commit-message-editor';
 import { TagDeletionScope } from '@extension/git/tag-deletion-scope';
 
 export function pickTagDeletionScope(tag: string, hasRemotes: boolean): Promise<TagDeletionScope | undefined> {
@@ -39,14 +39,11 @@ export async function pickMergeOptions(ref: string, extensionUri?: vscode.Uri, g
     ], `Merge "${ref}"`);
     if (strategy === undefined) { return undefined; }
     if (strategy !== MergeStrategy.SquashNoFastForward) { return { strategy }; }
-    const squashMessage = await promptForCommitMessage(`Squash branch '${ref}'`, 'Squash commit message', extensionUri, {
+    const messages = await promptForSquashMergeMessages(`Squash branch '${ref}'`, `Merge branch '${ref}' (squashed)`, extensionUri, {
         generateMessage: generateSquashMessage,
         autoGenerate: true,
     });
-    if (!squashMessage?.trim()) { return undefined; }
-    const message = await promptForCommitMessage(`Merge branch '${ref}' (squashed)`, 'Merge commit message', extensionUri);
-    if (!message?.trim()) { return undefined; }
-    return { strategy, squashMessage: squashMessage.trim(), message: message.trim() };
+    return messages ? { strategy, ...messages } : undefined;
 }
 
 export async function pickRebaseOptions(ref: string): Promise<RebaseOptions | undefined> {

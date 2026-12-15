@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
-import { promptForCommitMessage } from '@extension/utils/commit-message-editor';
+import { promptForCommitMessage, promptForSquashMergeMessages } from '@extension/utils/commit-message-editor';
 import { commands, resetMockVscode, Uri, window, workspace } from '@tests/mocks/vscode';
 
 describe('promptForCommitMessage', () => {
@@ -9,6 +9,92 @@ describe('promptForCommitMessage', () => {
     beforeEach(() => {
         resetMockVscode();
         workspace.values.set('lookGit.commitMessageEditor', 'editor');
+    });
+
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('keeps successive reword and squash editors independent and requests focus each time', async () => {
+        workspace.values.set('lookGit.commitMessageEditor', 'window');
+        const first = promptForCommitMessage('first draft', 'Reword first commit', extensionUri);
+        const firstPanel = await waitForCommitMessagePanel();
+        await vi.waitFor(() => expect(commands.calls.filter(call => call.command === 'workbench.action.focusWindow')).toHaveLength(1));
+        firstPanel.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'first edited' });
+        expect(await first).toBe('first edited');
+
+        const squash = promptForSquashMergeMessages('squash draft', 'merge draft', extensionUri);
+        const squashPanel = await waitForCommitMessagePanel();
+        await vi.waitFor(() => expect(commands.calls.filter(call => call.command === 'workbench.action.focusWindow')).toHaveLength(2));
+        squashPanel.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'squash edited', mergeMessage: 'merge edited' });
+        expect(await squash).toEqual({ squashMessage: 'squash edited', message: 'merge edited' });
+
+        const next = promptForCommitMessage('next draft', 'Reword next commit', extensionUri);
+        const nextPanel = await waitForCommitMessagePanel();
+        nextPanel.webview.messageHandler?.({ type: 'commitMessage/ready' });
+        expect(nextPanel.webview.messages).toContainEqual({ type: 'commitMessage/init', title: 'Reword next commit', message: 'next draft', canGenerate: false });
+        await vi.waitFor(() => expect(commands.calls.filter(call => call.command === 'workbench.action.focusWindow')).toHaveLength(3));
+        nextPanel.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'next edited' });
+        expect(await next).toBe('next edited');
+        expect(window.webviewPanels.every(panel => panel.disposed)).toBe(true);
+    });
+
+    it('reveals and requests native focus only after the floating window opens', async () => {
+        workspace.values.set('lookGit.commitMessageEditor', 'window');
+        let finishMove: (() => void) | undefined;
+        commands.registerCommand('workbench.action.moveEditorToNewWindow', () => new Promise<void>(resolve => { finishMove = resolve; }));
+        const result = promptForCommitMessage('draft', 'Commit message', extensionUri);
+        const panel = await waitForCommitMessagePanel();
+        const reveal = vi.spyOn(panel, 'reveal');
+        expect(commands.calls.some(call => call.command === 'workbench.action.focusWindow')).toBe(false);
+
+        finishMove?.();
+        await vi.waitFor(() => expect(commands.calls).toContainEqual({ command: 'workbench.action.focusWindow', args: [] }));
+        expect(reveal).toHaveBeenCalledWith(undefined, false);
+        panel.dispose();
+        expect(await result).toBeUndefined();
+    });
+
+    it('does not request focus after the message editor closes during window creation', async () => {
+        workspace.values.set('lookGit.commitMessageEditor', 'window');
+        let finishMove: (() => void) | undefined;
+        const moved = new Promise<void>(resolve => { finishMove = resolve; });
+        commands.registerCommand('workbench.action.moveEditorToNewWindow', () => moved);
+        const result = promptForCommitMessage('draft', 'Commit message', extensionUri);
+        const panel = await waitForCommitMessagePanel();
+        const reveal = vi.spyOn(panel, 'reveal');
+        panel.dispose();
+        await result;
+
+        finishMove?.();
+        await moved;
+        await Promise.resolve();
+        expect(reveal).not.toHaveBeenCalled();
+        expect(commands.calls.some(call => call.command === 'workbench.action.focusWindow')).toBe(false);
+    });
+
+    it('reports a focus failure while keeping the message editor usable', async () => {
+        workspace.values.set('lookGit.commitMessageEditor', 'window');
+        commands.failCommand('workbench.action.focusWindow', new Error('Focus denied'));
+        const result = promptForCommitMessage('draft', 'Commit message', extensionUri);
+        const panel = await waitForCommitMessagePanel();
+        await vi.waitFor(() => expect(window.warningMessages).toContainEqual(expect.objectContaining({ message: expect.stringContaining('Focus denied') })));
+        expect(panel.disposed).toBe(false);
+        panel.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'edited' });
+        expect(await result).toBe('edited');
+    });
+
+    it.each([undefined, '', ' \n '])('requires both messages when applying a squash merge with merge message %s', async mergeMessage => {
+        const result = promptForSquashMergeMessages('squash draft', 'merge draft', extensionUri);
+        const panel = await waitForCommitMessagePanel();
+        panel.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'squash', mergeMessage });
+        expect(await result).toBeUndefined();
+    });
+
+    it('returns both trimmed messages from the same editor', async () => {
+        const result = promptForSquashMergeMessages('squash draft', 'merge draft', extensionUri);
+        const panel = await waitForCommitMessagePanel();
+        panel.webview.messageHandler?.({ type: 'commitMessage/apply', message: ' squash\n\n body ', mergeMessage: ' merge ' });
+        expect(await result).toEqual({ squashMessage: 'squash\n\n body', message: 'merge' });
+        expect(window.webviewPanels).toHaveLength(1);
     });
 
     it('initializes the webview with the current commit message', async () => {
@@ -217,7 +303,7 @@ describe('promptForCommitMessage', () => {
 async function waitForCommitMessagePanel(): Promise<typeof window.webviewPanels[number]> {
     let panel: typeof window.webviewPanels[number] | undefined;
     await vi.waitFor(() => {
-        panel = window.webviewPanels.find((candidate) => candidate.viewType === 'lookGit.commitMessageEditor');
+        panel = window.webviewPanels.find((candidate) => candidate.viewType === 'lookGit.commitMessageEditor' && !candidate.disposed);
         if (!panel) { throw new Error('commit message panel did not open'); }
     });
     if (!panel) { throw new Error('commit message panel did not open'); }

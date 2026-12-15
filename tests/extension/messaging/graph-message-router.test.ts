@@ -490,12 +490,12 @@ describe('GraphMessageRouter', () => {
             });
             await vi.waitFor(() => expect(window.webviewPanels).toHaveLength(1), { timeout: 10000 });
             expect(operationStatuses(messages)).toEqual([]);
-            window.webviewPanels[0]?.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'Squashed feature' });
-            await vi.waitFor(() => expect(window.webviewPanels).toHaveLength(2), { timeout: 10000 });
-            expect(operationStatuses(messages)).toEqual([]);
-            window.webviewPanels[1]?.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'Merge feature (squashed)' });
+            window.webviewPanels[0]?.webview.messageHandler?.({
+                type: 'commitMessage/apply', message: 'Squashed feature', mergeMessage: 'Merge feature (squashed)',
+            });
             await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce(), { timeout: 10000 });
 
+            expect(window.webviewPanels).toHaveLength(1);
             expect(operationStatuses(messages)).toEqual([
                 GraphOperationStatus.Running, conflicts ? GraphOperationStatus.Conflict : GraphOperationStatus.Success,
             ]);
@@ -507,6 +507,7 @@ describe('GraphMessageRouter', () => {
                 expect(parent.gitTrim(['-C', subPath, 'rev-parse', 'HEAD^1'])).toBe(previousHead);
                 expect(parent.gitTrim(['-C', subPath, 'rev-list', '--count', `${previousHead}..HEAD`])).toBe('2');
                 expect(parent.gitTrim(['-C', subPath, 'log', '-1', '--format=%s', 'HEAD^2'])).toBe('Squashed feature');
+                expect(parent.gitTrim(['-C', subPath, 'log', '-1', '--format=%s'])).toBe('Merge feature (squashed)');
             }
         } finally {
             for (const panel of window.webviewPanels) { panel.dispose(); }

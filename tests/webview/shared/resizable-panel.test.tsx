@@ -12,6 +12,42 @@ describe('ResizablePanel', () => {
         document.body.removeAttribute('style');
     });
 
+    it('restores saved sizes when an existing uncontrolled panel is reopened', () => {
+        const props = {
+            storageKey: 'lookGit.test.persisted', defaultSize: 260, minSize: 120, maxSize: 560,
+            axis: ResizeAxis.Horizontal, handleSide: ResizeHandleSide.End, ariaLabel: 'Resize saved panel', title: 'Resize panel',
+        };
+        localStorage.setItem(props.storageKey, '320');
+        const { unmount } = render(<ResizablePanel {...props}>{style => <div style={style} />}</ResizablePanel>);
+        const handle = screen.getByRole('separator', { name: 'Resize saved panel' });
+        expect(handle).toHaveAttribute('aria-valuenow', '320');
+        fireEvent.keyDown(handle, { key: 'ArrowRight' });
+        expect(localStorage.getItem(props.storageKey)).toBe('336');
+        unmount();
+
+        render(<ResizablePanel {...props}>{style => <div style={style} />}</ResizablePanel>);
+        expect(screen.getByRole('separator', { name: 'Resize saved panel' })).toHaveAttribute('aria-valuenow', '336');
+    });
+
+    it('uses a controlled size without saving local state or moving before the owner updates it', () => {
+        const onSizeChange = vi.fn<(size: number) => void>();
+        const props = {
+            defaultSize: 260, minSize: 120, maxSize: 560, axis: ResizeAxis.Vertical,
+            handleSide: ResizeHandleSide.End, ariaLabel: 'Resize controlled panel', title: 'Resize panel', onSizeChange,
+        };
+        const { rerender } = render(<ResizablePanel {...props} size={350}>{style => <div data-testid="panel" style={style} />}</ResizablePanel>);
+        const handle = screen.getByRole('separator', { name: 'Resize controlled panel' });
+        fireEvent.keyDown(handle, { key: 'ArrowDown' });
+        expect(onSizeChange).toHaveBeenCalledWith(366);
+        expect(handle).toHaveAttribute('aria-valuenow', '350');
+        expect(screen.getByTestId('panel')).toHaveStyle({ height: '350px' });
+
+        rerender(<ResizablePanel {...props} size={366}>{style => <div data-testid="panel" style={style} />}</ResizablePanel>);
+        expect(handle).toHaveAttribute('aria-valuenow', '366');
+        expect(screen.getByTestId('panel')).toHaveStyle({ height: '366px' });
+        expect(localStorage.length).toBe(0);
+    });
+
     it('resizes an end-side panel with right and left arrows', async () => {
         const onSizeChange = vi.fn<(size: number) => void>();
         render(

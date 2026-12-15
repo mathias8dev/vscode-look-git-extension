@@ -5,7 +5,7 @@ import { withCancellationSignal } from '@extension/utils/vscode-cancellation';
 import { CommitMessageEditorMode } from '@extension/utils/commit-message-editor-mode';
 import type { CommitMessageWebviewToExtensionMessage } from '@protocol/commit-message/messages';
 import { getWebviewHtml } from '@extension/views/webview-html';
-import { movePanelToFloatingWindow as moveWebviewPanelToFloatingWindow } from '@extension/utils/floating-editor-window';
+import { movePanelToFloatingWindow } from '@extension/utils/floating-editor-window';
 
 const CONFIG_SECTION = 'lookGit';
 const CONFIG_KEY = 'commitMessageEditor';
@@ -14,6 +14,16 @@ const DEFAULT_MODE = CommitMessageEditorMode.Window;
 export interface CommitMessageEditorOptions {
     readonly generateMessage?: (signal: AbortSignal) => Promise<string>;
     readonly autoGenerate?: boolean;
+}
+
+export interface SquashMergeMessages {
+    readonly squashMessage: string;
+    readonly message: string;
+}
+
+interface CommitMessageDraft {
+    readonly message: string;
+    readonly mergeMessage?: string;
 }
 
 export function promptForCommitMessage(
@@ -34,7 +44,26 @@ export function promptForCommitMessage(
     if (!extensionUri) {
         throw new Error('Commit message editor requires the extension URI.');
     }
-    return openCommitMessagePanel(currentMessage, title, extensionUri, mode === CommitMessageEditorMode.Window, options);
+    return openCommitMessagePanel(currentMessage, title, extensionUri, mode === CommitMessageEditorMode.Window, options)
+        .then(draft => draft?.message);
+}
+
+export async function promptForSquashMergeMessages(
+    squashMessage: string,
+    mergeMessage: string,
+    extensionUri?: vscode.Uri,
+    options: CommitMessageEditorOptions = {},
+): Promise<SquashMergeMessages | undefined> {
+    const mode = vscode.workspace.getConfiguration(CONFIG_SECTION).get<CommitMessageEditorMode>(CONFIG_KEY, DEFAULT_MODE);
+    if (mode === CommitMessageEditorMode.Input) {
+        const squash = await promptForCommitMessage(squashMessage, 'Squash commit message', extensionUri, options);
+        if (!squash?.trim()) { return undefined; }
+        const merge = await promptForCommitMessage(mergeMessage, 'Merge commit message', extensionUri);
+        return merge?.trim() ? { squashMessage: squash.trim(), message: merge.trim() } : undefined;
+    }
+    if (!extensionUri) { throw new Error('Commit message editor requires the extension URI.'); }
+    const draft = await openCommitMessagePanel(squashMessage, 'Squash + no-ff', extensionUri, mode === CommitMessageEditorMode.Window, options, mergeMessage);
+    return draft?.mergeMessage ? { squashMessage: draft.message, message: draft.mergeMessage } : undefined;
 }
 
 async function promptForGeneratedInput(currentMessage: string, generate: (signal: AbortSignal) => Promise<string>): Promise<string | undefined> {
@@ -56,7 +85,8 @@ async function openCommitMessagePanel(
     extensionUri: vscode.Uri,
     floating: boolean,
     options: CommitMessageEditorOptions,
-): Promise<string | undefined> {
+    mergeMessage?: string,
+): Promise<CommitMessageDraft | undefined> {
     const panel = vscode.window.createWebviewPanel(
         'lookGit.commitMessageEditor',
         title,
@@ -69,7 +99,7 @@ async function openCommitMessagePanel(
     );
     panel.webview.html = getWebviewHtml(panel.webview, extensionUri, 'commitMessage');
 
-    return new Promise<string | undefined>((resolve) => {
+    return new Promise<CommitMessageDraft | undefined>((resolve) => {
         let settled = false;
         let generateController: AbortController | undefined;
         let autoGenerationStarted = false;
@@ -79,14 +109,16 @@ async function openCommitMessagePanel(
             generateController = new AbortController();
             void generateMessage(panel, requestId, options.generateMessage, generateController.signal);
         };
-        const finish = (message: string | undefined): void => {
+        const finish = (draft: CommitMessageDraft | undefined): void => {
             if (settled) { return; }
             settled = true;
             generateController?.abort();
             messageSubscription.dispose();
             disposeSubscription.dispose();
             panel.dispose();
-            resolve(message?.trim() ? message.trim() : undefined);
+            resolve(draft?.message.trim() && (mergeMessage === undefined || draft.mergeMessage?.trim())
+                ? { message: draft.message.trim(), ...(mergeMessage === undefined ? {} : { mergeMessage: draft.mergeMessage?.trim() }) }
+                : undefined);
         };
         const messageSubscription = panel.webview.onDidReceiveMessage((message: CommitMessageWebviewToExtensionMessage) => {
             switch (message.type) {
@@ -96,6 +128,7 @@ async function openCommitMessagePanel(
                         title,
                         message: currentMessage,
                         canGenerate: options.generateMessage !== undefined,
+                        ...(mergeMessage === undefined ? {} : { mergeMessage }),
                     });
                     if (options.autoGenerate && !autoGenerationStarted) {
                         autoGenerationStarted = true;
@@ -106,7 +139,7 @@ async function openCommitMessagePanel(
                     startGeneration(message.requestId);
                     return;
                 case 'commitMessage/apply':
-                    finish(message.message);
+                    finish(message);
                     return;
                 case 'commitMessage/cancel':
                     finish(undefined);
@@ -115,7 +148,7 @@ async function openCommitMessagePanel(
         });
         const disposeSubscription = panel.onDidDispose(() => { finish(undefined); });
         if (floating) {
-            movePanelToFloatingWindow(panel);
+            void movePanelToFloatingWindow(panel, 'Could not open commit message editor in a separate window. Continuing in an editor tab.');
         }
     });
 }
@@ -136,8 +169,4 @@ async function generateMessage(
         const message = error instanceof Error ? error.message : String(error);
         await panel.webview.postMessage({ type: 'commitMessage/generationError', requestId, message });
     }
-}
-
-function movePanelToFloatingWindow(panel: vscode.WebviewPanel): void {
-    void moveWebviewPanelToFloatingWindow(panel, 'Could not open commit message editor in a separate window. Continuing in an editor tab.');
 }

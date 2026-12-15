@@ -1,14 +1,17 @@
 import { useEffect, useRef } from 'react';
 import { Codicon } from '@webview/shared/codicon';
+import { CommitMessageSplit } from '@webview/commit-message/commit-message-split';
 
 interface CommitMessageEditorProps {
     readonly title: string;
     readonly message: string;
+    readonly mergeMessage?: string;
     readonly canGenerate: boolean;
     readonly generating: boolean;
     readonly generationError: string | undefined;
     readonly focusToken: number;
     readonly onMessageChange: (message: string) => void;
+    readonly onMergeMessageChange?: (message: string) => void;
     readonly onGenerate: () => void;
     readonly onApply: () => void;
     readonly onCancel: () => void;
@@ -17,16 +20,19 @@ interface CommitMessageEditorProps {
 export function CommitMessageEditor({
     title,
     message,
+    mergeMessage,
     canGenerate,
     generating,
     generationError,
     focusToken,
     onMessageChange,
+    onMergeMessageChange,
     onGenerate,
     onApply,
     onCancel,
 }: CommitMessageEditorProps) {
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const mergeTextareaRef = useRef<HTMLTextAreaElement>(null);
     const messageLengthRef = useRef(message.length);
 
     useEffect(() => {
@@ -35,13 +41,29 @@ export function CommitMessageEditor({
 
     useEffect(() => {
         const frame = requestAnimationFrame(() => {
+            if (mergeTextareaRef.current === document.activeElement || document.activeElement?.getAttribute('role') === 'separator') { return; }
             textareaRef.current?.focus();
             textareaRef.current?.setSelectionRange(messageLengthRef.current, messageLengthRef.current);
         });
         return () => cancelAnimationFrame(frame);
     }, [focusToken]);
 
-    const canCommit = !generating && message.trim().length > 0;
+    const paired = mergeMessage !== undefined;
+    const canCommit = !generating && message.trim().length > 0 && (!paired || mergeMessage.trim().length > 0);
+    const generateLabel = paired ? 'Generate squash commit message' : 'Generate commit message';
+    const messageField = (
+        <label className="commit-message-editor-field">
+            <span>{paired ? 'Squash commit message' : 'Commit message'}</span>
+            <textarea
+                ref={textareaRef}
+                className="commit-message-editor-textarea"
+                value={message}
+                disabled={generating}
+                spellCheck="false"
+                onChange={(event) => { onMessageChange(event.target.value); }}
+            />
+        </label>
+    );
 
     return (
         <main className="commit-message-editor">
@@ -57,14 +79,25 @@ export function CommitMessageEditor({
                     <Codicon name="close" />
                 </button>
             </header>
-            <textarea
-                ref={textareaRef}
-                className="commit-message-editor-textarea"
-                value={message}
-                disabled={generating}
-                spellCheck="false"
-                onChange={(event) => { onMessageChange(event.target.value); }}
-            />
+            <div className="commit-message-editor-fields">
+                {paired ? (
+                    <CommitMessageSplit
+                        squash={messageField}
+                        merge={
+                            <label className="commit-message-editor-field">
+                                <span>Merge commit message</span>
+                                <textarea
+                                    ref={mergeTextareaRef}
+                                    className="commit-message-editor-textarea"
+                                    value={mergeMessage}
+                                    spellCheck="false"
+                                    onChange={(event) => { onMergeMessageChange?.(event.target.value); }}
+                                />
+                            </label>
+                        }
+                    />
+                ) : messageField}
+            </div>
             <div className="commit-message-editor-bottom">
                 <footer className="commit-message-editor-actions">
                     <div className="commit-message-editor-secondary-actions">
@@ -73,8 +106,8 @@ export function CommitMessageEditor({
                                 className="commit-message-editor-generate"
                                 type="button"
                                 disabled={generating}
-                                title={generating ? 'Generating commit message' : 'Generate commit message'}
-                                aria-label={generating ? 'Generating commit message' : 'Generate commit message'}
+                                title={generating ? 'Generating commit message' : generateLabel}
+                                aria-label={generating ? 'Generating commit message' : generateLabel}
                                 onClick={onGenerate}
                             >
                                 <Codicon name={generating ? 'loading' : 'sparkle'} spin={generating} />
@@ -89,7 +122,7 @@ export function CommitMessageEditor({
                         onClick={onApply}
                     >
                         <Codicon name="check" />
-                        <span>Commit</span>
+                        <span>{paired ? 'Merge' : 'Commit'}</span>
                     </button>
                 </footer>
                 {generationError ? (

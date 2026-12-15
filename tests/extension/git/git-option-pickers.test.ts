@@ -4,7 +4,7 @@ import { PullStrategy } from '@application/ports/pull-strategy';
 import { MergeStrategy } from '@application/ports/merge-strategy';
 import { CommitCreationMode } from '@extension/git/commit-creation-mode';
 import { pickCommitCreationMode, pickMergeOptions, pickPullOptions, pickRebaseOptions, pickResetMode, pickStashOptions } from '@extension/git/git-option-pickers';
-import { resetMockVscode, setInputBoxValues, setQuickPickValue, window, workspace } from '@tests/mocks/vscode';
+import { commands, resetMockVscode, setInputBoxValues, setQuickPickValue, window, workspace } from '@tests/mocks/vscode';
 
 describe('Git option pickers', () => {
     afterEach(resetMockVscode);
@@ -49,19 +49,24 @@ describe('Git option pickers', () => {
         expect(await pickMergeOptions('feature')).toBeUndefined();
     });
 
-    it('reuses the configured commit message editor for both messages', async () => {
-        workspace.values.set('lookGit.commitMessageEditor', 'editor');
+    it.each(['editor', 'window'])('collects both messages in one configured %s', async mode => {
+        workspace.values.set('lookGit.commitMessageEditor', mode);
         setQuickPickValue('Squash + no-ff');
         const selection = pickMergeOptions('feature', vscode.Uri.file('/extension'));
         await vi.waitFor(() => expect(window.webviewPanels).toHaveLength(1));
-        window.webviewPanels[0]?.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'feat: combined change' });
-        await vi.waitFor(() => expect(window.webviewPanels).toHaveLength(2));
-        window.webviewPanels[1]?.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'Merge feature' });
+        window.webviewPanels[0]?.webview.messageHandler?.({ type: 'commitMessage/ready' });
+        expect(window.webviewPanels[0]?.webview.messages).toContainEqual({
+            type: 'commitMessage/init', title: 'Squash + no-ff', message: "Squash branch 'feature'",
+            mergeMessage: "Merge branch 'feature' (squashed)", canGenerate: false,
+        });
+        window.webviewPanels[0]?.webview.messageHandler?.({ type: 'commitMessage/apply', message: 'feat: combined change', mergeMessage: 'Merge feature' });
 
         expect(await selection).toEqual({
             strategy: MergeStrategy.SquashNoFastForward, squashMessage: 'feat: combined change', message: 'Merge feature',
         });
         expect(window.webviewPanels.every(panel => panel.disposed)).toBe(true);
+        expect(window.webviewPanels).toHaveLength(1);
+        expect(commands.calls.filter(call => call.command === 'workbench.action.moveEditorToNewWindow')).toHaveLength(mode === 'window' ? 1 : 0);
     });
 
     it('combines the rebase-merges and autostash options', async () => {

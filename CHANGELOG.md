@@ -18,6 +18,8 @@ All notable changes to Look Git are documented in this file.
 - Reload after updates received during an in-flight graph read, coalescing repeated refreshes and discarding cancelled responses after a reset
 
 #### Git Operations
+- Edit both Squash + no-ff commit messages in one window with a resizable 70/30 split, and explicitly request foreground focus after opening a floating commit message editor
+- Request foreground focus consistently for floating editors, including Visual Rebase and successive message editors, while preserving the editor-tab fallback and ignoring closed panels
 - Start the merge loading indicator after confirming its options and commit messages, including both messages for Squash + no-ff, and finish it before refreshing other views
 - Report view refresh failures separately from completed Git operations
 - Prevent standard merges from waiting for a hidden Git editor, and allow plain squash merges when Git configuration disables fast-forwards

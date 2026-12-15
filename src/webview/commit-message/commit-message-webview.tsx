@@ -12,6 +12,7 @@ import {
 export function CommitMessageWebview() {
     const [title, setTitle] = useState('Commit Message');
     const [message, setMessage] = useState('');
+    const [mergeMessage, setMergeMessage] = useState<string | undefined>(undefined);
     const [canGenerate, setCanGenerate] = useState(false);
     const [generatingRequestId, setGeneratingRequestId] = useState<string | undefined>(undefined);
     const [generationError, setGenerationError] = useState<string | undefined>(undefined);
@@ -25,6 +26,7 @@ export function CommitMessageWebview() {
                 case 'commitMessage/init':
                     setTitle(event.data.title);
                     setMessage(event.data.message);
+                    setMergeMessage(event.data.mergeMessage);
                     setCanGenerate(event.data.canGenerate);
                     setFocusToken((value) => value + 1);
                     return;
@@ -68,13 +70,15 @@ export function CommitMessageWebview() {
         <CommitMessageEditor
             title={title}
             message={message}
+            mergeMessage={mergeMessage}
             canGenerate={canGenerate}
             generating={generatingRequestId !== undefined}
             generationError={generationError}
             focusToken={focusToken}
             onMessageChange={setMessage}
+            onMergeMessageChange={setMergeMessage}
             onGenerate={generateMessage}
-            onApply={() => postToExtension(messageForCommitMessageApply(message))}
+            onApply={() => postToExtension(messageForCommitMessageApply(message, mergeMessage))}
             onCancel={() => postToExtension(messageForCommitMessageCancel())}
         />
     );

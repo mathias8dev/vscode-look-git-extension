@@ -63,7 +63,8 @@
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  min-height: 100%;
+  min-height: 0;
+  height: 100%;
   resize: none;
   padding: 0.75em;
   border: 1px solid var(--vscode-input-border, transparent);
@@ -72,6 +73,47 @@
   background: var(--vscode-input-background);
   font: inherit;
   line-height: 1.45;
+}
+
+.commit-message-editor-fields {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  gap: 0.75em;
+  min-height: 0;
+  overflow: auto;
+}
+
+.commit-message-split {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.commit-message-split-squash,
+.commit-message-split-merge {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.commit-message-split-squash {
+  flex: none;
+}
+
+.commit-message-split-merge {
+  flex: 1;
+}
+
+.commit-message-split > .resizable-panel-handle {
+  touch-action: none;
+}
+
+.commit-message-editor-field {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 0.4em;
+  min-width: 0;
+  min-height: 0;
 }
 
 .commit-message-editor-bottom {

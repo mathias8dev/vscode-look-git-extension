@@ -11,7 +11,8 @@ import { ResizeHandleSide } from '@webview/shared/resize-handle-side';
 const KEYBOARD_STEP = 16;
 
 interface ResizablePanelProps {
-    readonly storageKey: string;
+    readonly storageKey?: string;
+    readonly size?: number;
     readonly defaultSize: number;
     readonly minSize: number;
     readonly maxSize: number;
@@ -34,6 +35,7 @@ interface ResizeDrag {
 
 export function ResizablePanel({
     storageKey,
+    size: controlledSize,
     defaultSize,
     minSize,
     maxSize,
@@ -45,21 +47,23 @@ export function ResizablePanel({
     getCurrentSize,
     children,
 }: ResizablePanelProps) {
-    const [size, setSize] = useState(() => readSavedSize(storageKey, minSize, maxSize, defaultSize));
+    const [savedSize, setSize] = useState(() => readSavedSize(storageKey, minSize, maxSize, defaultSize));
+    const size = controlledSize ?? savedSize;
     const dragRef = useRef<ResizeDrag | undefined>(undefined);
 
     const clampSize = useCallback((value: number): number =>
         Math.min(maxSize, Math.max(minSize, value)), [maxSize, minSize]);
 
     const saveSize = useCallback((value: number) => {
+        if (!storageKey) { return; }
         try { localStorage.setItem(storageKey, String(value)); } catch {}
     }, [storageKey]);
 
     const setPanelSize = useCallback((value: number, save: boolean) => {
-        setSize(value);
+        if (controlledSize === undefined) { setSize(value); }
         onSizeChange?.(value);
         if (save) { saveSize(value); }
-    }, [onSizeChange, saveSize]);
+    }, [controlledSize, onSizeChange, saveSize]);
 
     const finishResize = useCallback((target?: HTMLDivElement, nextSize?: number) => {
         const drag = dragRef.current;
@@ -207,7 +211,8 @@ function handleClassForAxis(axis: ResizeAxis): string {
     return axis === ResizeAxis.Horizontal ? 'resizable-panel-handle-horizontal' : 'resizable-panel-handle-vertical';
 }
 
-function readSavedSize(storageKey: string, minSize: number, maxSize: number, defaultSize: number): number {
+function readSavedSize(storageKey: string | undefined, minSize: number, maxSize: number, defaultSize: number): number {
+    if (!storageKey) { return defaultSize; }
     try {
         const raw = localStorage.getItem(storageKey);
         const value = raw ? parseInt(raw, 10) : NaN;

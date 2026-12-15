@@ -8,8 +8,8 @@ export function messageForCommitMessageGenerate(requestId: string): CommitMessag
     return { type: 'commitMessage/generate', requestId };
 }
 
-export function messageForCommitMessageApply(message: string): CommitMessageWebviewToExtensionMessage {
-    return { type: 'commitMessage/apply', message };
+export function messageForCommitMessageApply(message: string, mergeMessage?: string): CommitMessageWebviewToExtensionMessage {
+    return { type: 'commitMessage/apply', message, ...(mergeMessage === undefined ? {} : { mergeMessage }) };
 }
 
 export function messageForCommitMessageCancel(): CommitMessageWebviewToExtensionMessage {
